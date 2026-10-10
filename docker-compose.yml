@@ -1,3 +1,4 @@
+name: money-mgr-web
 services:
   mmw:
     build: .
@@ -12,8 +13,9 @@ services:
       # - MMW_AUTH_HEADER=Remote-User       # trust the proxy's login (SSO proxies only)
     volumes:
       - ./data:/config:z  # z: relabel for SELinux hosts, a no-op elsewhere
-    # Plain HTTP, so only this machine can reach it. To publish it, put a
+    # Plain HTTP on every interface: keep it on a trusted network, or put a
     # TLS reverse proxy in front (see "Deploying publicly" in README.md).
+    # For this machine only, use "127.0.0.1:5732:5732".
     ports:
-      - "127.0.0.1:5732:5732"
+      - 5732:5732
     restart: unless-stopped

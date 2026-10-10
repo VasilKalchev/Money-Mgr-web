@@ -3,6 +3,4 @@ data/
 *.mmbak
 __pycache__/
 
-# Personal scratch list
-docs/todo.md
 .venv/

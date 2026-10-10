@@ -1,4 +1,4 @@
-FROM python:3.12-alpine
+FROM python:3.14-alpine
 
 ARG VERSION=dev
 ARG BUILD_DATE
@@ -37,7 +37,7 @@ RUN mkdir /config
 VOLUME /config
 EXPOSE 5732
 
-HEALTHCHECK --interval=1m --timeout=5s --start-period=20s \
+HEALTHCHECK --interval=2m --timeout=5s --start-period=20s \
     CMD wget -qO /dev/null http://127.0.0.1:5732/healthz || exit 1
 
 # Starts as root to fix /config's owner, then drops to PUID:PGID.
