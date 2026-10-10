@@ -305,15 +305,18 @@
         <input type="text" inputmode="numeric" class="time-input" value="{{ r.tx_time }}" pattern="\d{2}:\d{2}(:\d{2})?" placeholder="HH:MM:SS" onchange="patchDateTime(this)" style="display:none">
         <span class="group-diff" style="font-size:11px;"></span>
       </td>
-      <td data-col="account" title="assetUid = {{ r.account_uid }}">
-        {% if r.DO_TYPE == '3' %}
-          <span class="muted">{{ r.account_name }} &rarr; {{ r.to_account_name }}</span>
-        {% elif r.DO_TYPE == '4' %}
-          <span class="muted">{{ r.account_name }} &larr; {{ r.to_account_name }}</span>
-        {% else %}
-          <select onchange="patchField('/api/transactions/{{ r.uid }}', 'assetUid', this.value, this)">
+      <td data-col="account" class="nowrap" title="assetUid = {{ r.account_uid }}{{ ' | toAssetUid = ' ~ r.to_account_uid if r.DO_TYPE in ('3', '4') }}">
+        <select class="account-select" onchange="patchField('/api/transactions/{{ r.uid }}', 'assetUid', this.value, this)">
+          {% for a in accounts %}
+          <option value="{{ a.uid }}" {{ 'selected' if a.uid == r.account_uid }}>{{ a.NIC_NAME }}</option>
+          {% endfor %}
+        </select>
+        {% if r.DO_TYPE in ('3', '4') %}
+          {{ '&rarr;'|safe if r.DO_TYPE == '3' else '&larr;'|safe }}
+          <select class="to-account-select" title="toAssetUid: the other side of the transfer"
+                  onchange="patchField('/api/transactions/{{ r.uid }}', 'toAssetUid', this.value, this)">
             {% for a in accounts %}
-            <option value="{{ a.uid }}" {{ 'selected' if a.uid == r.account_uid }}>{{ a.NIC_NAME }}</option>
+            <option value="{{ a.uid }}" {{ 'selected' if a.uid == r.to_account_uid }}>{{ a.NIC_NAME }}</option>
             {% endfor %}
           </select>
         {% endif %}
@@ -763,7 +766,7 @@ function prefillBulkValue(field) {
   const row = firstSelectedRow();
   if (!row) return;
   if (field === 'assetUid') {
-    const src = row.querySelector('td[data-col="account"] select');
+    const src = row.querySelector('.account-select');
     const dst = document.getElementById('bulk-value-select');
     if (src && dst) dst.value = src.value;
   } else if (field === 'ctgUid') {
@@ -904,7 +907,7 @@ function applyBulkEdit() {
       return;
     }
     let el = null;
-    if (field === 'assetUid') el = row.querySelector('td[data-col="account"] select');
+    if (field === 'assetUid') el = row.querySelector('.account-select');
     else if (field === 'ZCONTENT') el = row.querySelector('td[data-col="note"] input');
     else if (field === 'ZDATA') el = row.querySelector('td[data-col="description"] input');
     if (!el) { skipped++; return; }

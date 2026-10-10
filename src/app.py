@@ -1025,7 +1025,7 @@ def categories():
 # The pages' inline edits name MM columns (base.html keys staged edits by
 # them); these map each to its field in edits.py.
 TRANSACTION_FIELDS = {"AMOUNT_ACCOUNT": "amount", "ZCONTENT": "note", "ZDATA": "description",
-                      "ctgUid": "category", "assetUid": "account"}
+                      "ctgUid": "category", "assetUid": "account", "toAssetUid": "to_account"}
 ACCOUNT_FIELDS = {"NIC_NAME": "name", "groupUid": "group", "ORDERSEQ": "order", "ZDATA": "status"}
 CATEGORY_FIELDS = {"NAME": "name", "ORDERSEQ": "order"}
 

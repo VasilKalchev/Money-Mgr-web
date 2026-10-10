@@ -136,10 +136,16 @@ def test_page_edit_of_a_transfer_carries_over_to_its_other_row(client):
     assert (a["WDATE"], a["ZDATE"]) == (b["WDATE"], b["ZDATE"]) == ("2025-05-06", a["ZDATE"])
 
 
-def test_page_cannot_move_a_transfer_leg_to_another_account(client):
-    add_transfer(dbstore.store_for("alice").db_path)
-    assert patch(client, "/api/transactions/x4", field="assetUid", value="a1").status_code == 400
+def test_page_edit_of_a_transfer_account_moves_both_rows(client):
+    path = dbstore.store_for("alice").db_path
+    add_transfer(path)
+    mmbak.execute(path, "INSERT INTO ASSETS (NIC_NAME, ORDERSEQ, ZDATA, uid, currencyUid, groupUid) "
+                        "VALUES ('Savings', 3, '0', 'a3', 'cur-eur', 'g1')")
+    assert patch(client, "/api/transactions/x4", field="assetUid", value="a1").status_code == 400  # both a1
     assert db_row(client, "x4")["assetUid"] == "a2"
+    assert patch(client, "/api/transactions/x3", field="toAssetUid", value="a3").status_code == 200
+    a, b = db_row(client, "x3"), db_row(client, "x4")
+    assert (a["assetUid"], a["toAssetUid"], b["assetUid"], b["toAssetUid"]) == ("a1", "a3", "a3", "a1")
 
 
 def test_page_category_must_fit_the_row(client):

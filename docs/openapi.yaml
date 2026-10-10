@@ -394,17 +394,17 @@ paths:
       description: |
         Changing the amount or the account restates the main-currency
         amount, and the entered amount by the same ratio unless
-        `entered_amount` is given. A transfer's accounts can't be changed
-        (delete it and add a new one), and only income and expense have a
-        category.
+        `entered_amount` is given. Only income and expense have a category.
 
         `type` changes between `income` and `expense` (with a `category`
         from the new tree) and between `balance_increase` and
         `balance_decrease`; the uid stays.
 
-        On either row of a transfer, the date, time, note and description
-        are written to the other row too, and the response has it as
-        `mirror`. The other row's amount follows when both accounts share a
+        On either row of a transfer, the date, time, note, description and
+        accounts are written to the other row too (its `account` is this
+        row's `to_account` and the other way round), and the response has
+        it as `mirror`. A new sending account takes the transfer's fee with
+        it. The other row's amount follows when both accounts share a
         currency; across currencies set it with `to_amount` on the sending
         row (or a PATCH of the mirror).
 
@@ -732,7 +732,10 @@ components:
           description: Income and expense only, from that tree.
         account:
           type: string
-          description: Not for transfers.
+          description: The row's own account; on a transfer, not its `to_account`.
+        to_account:
+          type: string
+          description: Transfers only, the other account; not the row's `account`.
         type:
           description: |
             A name or a code. `income` <-> `expense` (needs `category`) or

@@ -1188,7 +1188,9 @@ async function openForm(kind, args) {
         category: t.category, amount, cur: other ? t.entered_currency : null, note: t.note, description: t.description,
         loading: false });
       // A transfer's receiving leg edits as the transfer it belongs to.
-      if (t.type === '4') Object.assign(F, { type: '3', account: t.to_account || '', to_account: t.account || '' });
+      if (t.type === '4') {
+        Object.assign(F, { type: '3', account: t.to_account || '', to_account: t.account || '', mirror: true });
+      }
       F.orig = { ...F };
       renderForm();
     } catch (e) {
@@ -1249,10 +1251,10 @@ function evalAmount(text) {
   return terms.reduce((sum, t) => sum + parseFloat(t), 0);
 }
 
-function field(label, value, { panel, readonly, extra } = {}) {
+function field(label, value, { panel, extra } = {}) {
   return h`<div class="field ${F.panel === panel && panel ? 'on' : ''}">
     <div class="lbl">${label}</div>
-    <div class="val ${readonly ? 'ro' : ''}" ${panel && !readonly ? raw(`data-act="panel" data-panel="${panel}"`) : ''}>
+    <div class="val" ${panel ? raw(`data-act="panel" data-panel="${panel}"`) : ''}>
       <span>${value}</span>${extra}</div></div>`;
 }
 
@@ -1276,7 +1278,6 @@ function renderForm() {
   const amountText = F.panel === 'amount' ? `${currency(entryCurrency()).symbol} ${F.amount}`
     : F.amount === '' ? '' : money(evalAmount(F.amount), entryCurrency());
   const accountName = uid => (accountBy(uid) || {}).name || '';
-  const lockedAccounts = F.mode === 'edit' && transfer;
   el.innerHTML = h`${head}<div class="body">
     ${!adjustment && h`<div class="types">${['0', '1', '3'].map(x => h`<button type="button"
       class="t${x} ${x === t ? 'on' : ''}" data-act="type" data-type="${x}" ${locked(x) ? raw('disabled') : ''}>${TYPE_NAMES[x]}</button>`)}</div>`}
@@ -1285,8 +1286,8 @@ function renderForm() {
         <span class="pick">${shortDateFmt.format(d)} (${weekdayFmt.format(d)})<input type="date" data-f="date" value="${F.date}" required></span>
         <span class="pick">${F.time}<input type="time" data-f="time" value="${F.time}" required></span></div></div>
       ${transfer
-        ? [field('From', accountName(F.account), { panel: 'account', readonly: lockedAccounts }),
-          field('To', accountName(F.to_account), { panel: 'to_account', readonly: lockedAccounts })]
+        ? [field('From', accountName(F.account), { panel: 'account' }),
+          field('To', accountName(F.to_account), { panel: 'to_account' })]
         : field('Account', accountName(F.account), { panel: 'account' })}
       ${!transfer && !adjustment && field('Category', categoryLabel(F.category), { panel: 'category' })}
       ${field('Amount', amountText, { panel: 'amount', extra: transfer && F.mode === 'add'
@@ -1411,6 +1412,12 @@ function changes() {
   const out = {};
   for (const k of ['type', 'date', 'time', 'note', 'description']) if (data[k] !== o[k]) out[k] = data[k];
   if (t !== '3' && data.account !== o.account) out.account = data.account;
+  if (t === '3') {
+    // The edit goes to the row opened; a receiving leg's own account is To.
+    const [from, to] = F.mirror ? ['to_account', 'account'] : ['account', 'to_account'];
+    if (F.account !== o.account) out[from] = F.account;
+    if (F.to_account !== o.to_account) out[to] = F.to_account;
+  }
   if ('category' in data && (data.category !== o.category || out.type)) out.category = data.category;
   if (Math.abs(evalAmount(F.amount) - evalAmount(o.amount)) > 1e-9 || F.cur !== o.cur) {
     Object.assign(out, amountFields());

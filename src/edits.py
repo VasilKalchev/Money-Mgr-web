@@ -26,8 +26,8 @@ class EditError(Exception):
         self.message, self.status = message, status
 
 
-TRANSACTION_FIELDS = {"date", "time", "amount", "note", "description", "category", "account", "type",
-                      "entered_amount", "entered_currency", "to_amount"}
+TRANSACTION_FIELDS = {"date", "time", "amount", "note", "description", "category", "account", "to_account",
+                      "type", "entered_amount", "entered_currency", "to_amount"}
 # Type changes allowed: they keep the row's shape (an adjustment stays an
 # adjustment, a categorised row stays categorised).
 TYPE_SWAPS = ({"0", "1"}, {"7", "8"})
@@ -308,14 +308,16 @@ def create_transaction(con, data):
 
 def update_transaction(con, uid, changes):
     """Change any of TRANSACTION_FIELDS in one go (type as a DO_TYPE code).
-    Transfers keep their accounts (delete and re-add to move one), and only
-    income and expense rows have a category. Changing either row of a
-    transfer carries the date, time, note and description over to the other
-    row (the amount: see _transfer_mirror_changes). Returns the other row's
-    uid, or None if the row isn't part of a transfer."""
+    account is the row's own (assetUid), to_account the other side of a
+    transfer (toAssetUid), and only income and expense rows have a category.
+    Changing either row of a transfer carries the date, time, note,
+    description and accounts over to the other row (the amount: see
+    _transfer_mirror_changes), and a new sending account takes the
+    transfer's fee with it. Returns the other row's uid, or None if the row
+    isn't part of a transfer."""
     _check_fields(changes, TRANSACTION_FIELDS)
-    rows = _rows(con, "SELECT DO_TYPE, WDATE, ZDATE, AMOUNT_ACCOUNT, assetUid, txUidTrans FROM INOUTCOME "
-                      "WHERE uid = ?", (uid,))
+    rows = _rows(con, "SELECT DO_TYPE, WDATE, ZDATE, AMOUNT_ACCOUNT, assetUid, toAssetUid, txUidTrans, txUidFee "
+                      "FROM INOUTCOME WHERE uid = ?", (uid,))
     if not rows:
         raise EditError("not found", 404)
     row = rows[0]
@@ -341,12 +343,15 @@ def update_transaction(con, uid, changes):
             raise EditError("only income and expense transactions have a category")
         _check_category(con, changes["category"], int(do_type))
         cols["ctgUid"] = changes["category"]
-    if "account" in changes:
-        if is_transfer:
-            raise EditError("a transfer's accounts can't be changed; delete it and add a new one")
-        if not _find(con, "SELECT 1 FROM ASSETS WHERE uid = ?", changes["account"]):
-            raise EditError("unknown account")
-        cols["assetUid"] = changes["account"]
+    if "to_account" in changes and not is_transfer:
+        raise EditError("to_account is only for transfers")
+    for key, col in (("account", "assetUid"), ("to_account", "toAssetUid")):
+        if key in changes:
+            if not _find(con, "SELECT 1 FROM ASSETS WHERE uid = ?", changes[key]):
+                raise EditError(f"unknown {key.replace('_', ' ')}")
+            cols[col] = changes[key]
+    if is_transfer and cols.get("assetUid", row["assetUid"]) == cols.get("toAssetUid", row["toAssetUid"]):
+        raise EditError("pick two different accounts for a transfer")
     if "to_amount" in changes and do_type != "3":
         raise EditError("to_amount is for the sending row of a transfer" if do_type == "4"
                         else "to_amount is only for transfers")
@@ -368,8 +373,16 @@ def update_transaction(con, uid, changes):
 
     mirror_uid, mirror_cols = (_transfer_mirror_changes(con, uid, row, changes, cols) if is_transfer
                                else (None, {}))
+    updates = [(uid, cols), (mirror_uid, mirror_cols)]
+    sender = cols.get("assetUid") if do_type == "3" else cols.get("toAssetUid") if do_type == "4" else None
+    if sender and row["txUidFee"]:
+        # The fee is an expense on the sending account, so it moves with it.
+        for fee in _rows(con, "SELECT uid, AMOUNT_ACCOUNT FROM INOUTCOME WHERE txUidFee = ? AND DO_TYPE = '1'",
+                         (row["txUidFee"],)):
+            updates.append((fee["uid"], {"assetUid": sender,
+                                         **_amount_columns(con, fee["uid"], fee["AMOUNT_ACCOUNT"], sender)}))
     now = _now_ms()
-    for u, c in ((uid, cols), (mirror_uid, mirror_cols)):
+    for u, c in updates:
         if u and c:
             _update(con, "INOUTCOME", {**c, "UTIME": now}, {"uid": u})
     return mirror_uid
@@ -377,26 +390,36 @@ def update_transaction(con, uid, changes):
 
 def _transfer_mirror_changes(con, uid, row, changes, cols):
     """(the other row's uid, its columns to write) for a change to one row of
-    a transfer: the same date, time, note and description, and its amount
-    from to_amount, or the same amount when both accounts share a currency.
-    Across currencies a new amount leaves the other row's alone, so changing
-    both rows gives each the amount asked for. (None, {}) if the other row
-    is missing."""
+    a transfer: the same date, time, note and description, this row's
+    accounts the other way round, and its amount from to_amount, or the same
+    amount when both accounts share a currency. Across currencies a new
+    amount leaves the other row's alone, so changing both rows gives each
+    the amount asked for. (None, {}) if the other row is missing."""
     link = row["txUidTrans"]
-    other = _rows(con, """SELECT i.uid, a.currencyUid = b.currencyUid AS same_currency
-                          FROM INOUTCOME i
-                          LEFT JOIN ASSETS a ON a.uid = i.assetUid
-                          LEFT JOIN ASSETS b ON b.uid = ?
-                          WHERE i.txUidTrans = ? AND i.uid <> ? AND i.DO_TYPE IN ('3', '4')""",
-                  (row["assetUid"], link, uid)) if link else []
+    other = _rows(con, "SELECT uid, assetUid, AMOUNT_ACCOUNT FROM INOUTCOME "
+                       "WHERE txUidTrans = ? AND uid <> ? AND DO_TYPE IN ('3', '4')", (link, uid)) if link else []
     if len(other) != 1:
         return None, {}
     other_uid = other[0]["uid"]
     out = {c: cols[c] for c in ("WDATE", "ZDATE", "ZCONTENT", "ZDATA") if c in cols}
+    if "assetUid" in cols:
+        out["toAssetUid"] = cols["assetUid"]
+    other_account = cols.get("toAssetUid")
+    if other_account:
+        out["assetUid"] = other_account
+    same_currency = _rows(con, "SELECT (SELECT currencyUid FROM ASSETS WHERE uid = ?) = "
+                               "(SELECT currencyUid FROM ASSETS WHERE uid = ?) AS same",
+                          (cols.get("assetUid", row["assetUid"]), other_account or other[0]["assetUid"]))[0]["same"]
     if "to_amount" in changes:
-        out.update(_amount_columns(con, other_uid, _amount_arg(changes["to_amount"], "to_amount", allow_zero=True)))
-    elif "amount" in changes and other[0]["same_currency"]:
-        out.update(_amount_columns(con, other_uid, cols["AMOUNT_ACCOUNT"]))
+        amount = _amount_arg(changes["to_amount"], "to_amount", allow_zero=True)
+    elif "amount" in changes and same_currency:
+        amount = cols["AMOUNT_ACCOUNT"]
+    elif other_account:
+        # Its amount stays, restated in its new account's currency.
+        amount = other[0]["AMOUNT_ACCOUNT"]
+    else:
+        return other_uid, out
+    out.update(_amount_columns(con, other_uid, amount, other_account))
     return other_uid, out
 
 

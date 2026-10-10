@@ -331,11 +331,38 @@ def test_patch_rejects(api, body):
     assert dict(row("t1")) == before
 
 
-def test_patch_transfer_keeps_accounts_and_has_no_category(api):
+def test_patch_transfer_has_no_category(api):
     t = api.post("transactions", {"type": "transfer", "account": "a1", "to_account": "a2", "amount": 9}).get_json()["transaction"]
-    assert api.patch(f"transactions/{t['uid']}", {"account": "a2"}).status_code == 400
     assert api.patch(f"transactions/{t['uid']}", {"category": "c-fun"}).status_code == 400
     assert api.patch(f"transactions/{t['uid']}", {"note": "rent"}).status_code == 200
+
+
+def test_patch_transfer_accounts(api):
+    mmbak.execute(db_path(), "INSERT INTO ASSETS (NIC_NAME, ORDERSEQ, ZDATA, uid, currencyUid, groupUid) "
+                             "VALUES ('Savings', 3, '0', 'a3', 'cur-eur', 'g1')")
+    t = api.post("transactions", {"type": "transfer", "account": "a1", "to_account": "a3", "amount": 9,
+                                  "fee": 1, "fee_category": "c-fun"}).get_json()["transaction"]
+    for bad in ({"account": "a3"}, {"to_account": "a1"}, {"to_account": "nope"}):
+        assert api.patch(f"transactions/{t['uid']}", bad).status_code == 400
+    assert api.patch("transactions/t1", {"to_account": "a2"}).status_code == 400  # not a transfer
+
+    # The receiving side moves to a2 (USD): the mirror's amount stays, restated.
+    m = api.patch(f"transactions/{t['uid']}", {"to_account": "a2"}).get_json()["mirror"]
+    assert (m["account_uid"], m["to_account_uid"], m["amount"]) == ("a2", "a1", 9)
+    assert row(m["uid"])["ZMONEY"] == "8.1"
+    assert row(t["uid"])["toAssetUid"] == "a2"
+
+    # From the mirror: its own account is the receiving one, to_account the sender.
+    r = api.patch(f"transactions/{m['uid']}", {"account": "a3", "to_account": "a2"}).get_json()
+    assert (r["transaction"]["account_uid"], r["transaction"]["to_account_uid"]) == ("a3", "a2")
+    assert (r["mirror"]["account_uid"], r["mirror"]["to_account_uid"]) == ("a2", "a3")
+    fee = mmbak.query(db_path(), "SELECT * FROM INOUTCOME WHERE txUidFee = ? AND DO_TYPE = '1'",
+                      (row(t["uid"])["txUidFee"],))[0]
+    assert (fee["assetUid"], fee["AMOUNT_ACCOUNT"], fee["ZMONEY"]) == ("a2", 1, "0.9")  # moved with the sender
+
+    # A swap in one go is fine.
+    r = api.patch(f"transactions/{t['uid']}", {"account": "a3", "to_account": "a2"}).get_json()
+    assert (r["mirror"]["account_uid"], r["mirror"]["to_account_uid"]) == ("a2", "a3")
 
 
 def test_patch_missing(api):

@@ -17,6 +17,9 @@ Notable changes to Money Mgr web. The format follows
   its name and root. Every category now has `deleted`.
 - API: `GET /transactions` filters by `transfer_id` (repeatable), to find
   the other row of a transfer.
+- A transfer's accounts can be changed, in the app, the editor and the API
+  (`account` and the new `to_account` on `PATCH /transactions/{uid}`).
+  Both rows follow, and a fee moves with the sending account.
 
 ### Fixed
 
