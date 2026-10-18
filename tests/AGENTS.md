@@ -10,7 +10,7 @@ synthetic databases.
 
 Add a test next to the code you change:
 
-- `test_users.py`: accounts, throttling
+- `test_users.py`: accounts, login and token throttling
 - `test_dbstore.py`: install, backups
 - `test_filters.py`: the editor's transaction filters
 - `test_reads.py`: `reads.py`, on a plain connection without Flask

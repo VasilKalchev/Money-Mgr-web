@@ -95,6 +95,29 @@ def test_wrong_secret_for_a_real_token_id_is_401(api):
     assert api.get("accounts", token=api.token[:-4] + "AAAA").status_code == 401
 
 
+def test_bad_tokens_lock_the_address_out(api):
+    for _ in range(users.MAX_FAILURES["token"]):
+        assert api.get("status", token="mmw_x_y").status_code == 401
+    r = api.get("status")  # a good token isn't even checked now
+    assert r.status_code == 429 and r.get_json()["ok"] is False
+    assert 0 < int(r.headers["Retry-After"]) <= users.LOCKOUT_SECONDS + 1
+    assert users.locked_out("127.0.0.1", "alice") == 0  # logins count apart
+
+
+def test_good_token_resets_the_count(api):
+    for _ in range(users.MAX_FAILURES["token"] - 1):
+        api.get("status", token="mmw_x_y")
+    assert api.get("status").status_code == 200
+    assert api.get("status", token="mmw_x_y").status_code == 401
+    assert api.get("status").status_code == 200
+
+
+def test_sessions_on_v1_are_not_token_throttled(client):
+    for _ in range(users.MAX_FAILURES["token"]):
+        users.record_token_failure("127.0.0.1")
+    assert client.get("/api/v1/status").status_code == 200
+
+
 def test_token_only_works_on_v1(api):
     r = api.c.get("/api/transactions/uids", headers={"Authorization": f"Bearer {api.token}"})
     assert r.status_code == 401

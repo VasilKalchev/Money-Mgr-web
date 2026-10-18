@@ -14,7 +14,7 @@
   `config.json`, managed database, schema-version validation,
   `install_db()` and backups.
 - `users.py`: accounts in `app.json` (werkzeug password hashes), username
-  rules, login throttling.
+  rules, throttling of failed logins and API tokens.
 - `gdrive.py`, `merge.py`, `dbsync.py`: Drive/OAuth, the three-way merge and
   sync orchestration. See `docs/SYNC.md` before changing them.
 - `templates/` and `static/` have their own `AGENTS.md`.
@@ -35,7 +35,8 @@ user created.
 
 - Auth (`_authenticate()` before_request): on `/api/v1/`, an
   `Authorization: Bearer` API token (`users.user_for_token()`; read-only
-  tokens get 403 on non-GET) wins and skips CSRF; otherwise a trusted proxy header
+  tokens get 403 on non-GET; 20 invalid ones from an address in 15 minutes
+  get it 429 for any token) wins and skips CSRF; otherwise a trusted proxy header
   (`MMW_AUTH_HEADER`, honored only from `MMW_TRUSTED_PROXIES` addresses/CIDRs;
   unknown names get a password-less account) wins, else the Flask session
   (`user` + `ver`, which must match the user's `session_version`; bumping

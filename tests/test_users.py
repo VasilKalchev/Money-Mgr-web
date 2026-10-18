@@ -149,3 +149,21 @@ def test_clear_failures():
         users.record_failure("1.1.1.1", "bob")
     users.clear_failures("1.1.1.1", "bob")
     assert users.locked_out("1.1.1.1", "bob") == 0
+
+
+def test_ip_only_failures():
+    for _ in range(users.MAX_FAILURES["ip"]):
+        users.record_failure("1.1.1.1")
+    assert users.locked_out("1.1.1.1") > 0
+    assert users.locked_out("1.1.1.1", "bob") > 0
+    assert users.locked_out("2.2.2.2", "bob") == 0
+
+
+def test_token_failures_count_apart_from_logins():
+    for _ in range(users.MAX_FAILURES["token"]):
+        users.record_token_failure("1.1.1.1")
+    assert users.token_locked_out("1.1.1.1") > 0
+    assert users.token_locked_out("2.2.2.2") == 0
+    assert users.locked_out("1.1.1.1", "bob") == 0
+    users.clear_token_failures("1.1.1.1")
+    assert users.token_locked_out("1.1.1.1") == 0

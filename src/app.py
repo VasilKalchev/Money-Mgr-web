@@ -256,9 +256,16 @@ def _authenticate():
     g.user, g.via_proxy, g.is_admin, g.token = None, False, False, None
     token = _bearer_token()
     if token is not None:
+        ip = client_ip()
+        wait = users.token_locked_out(ip)
+        if wait:
+            return (jsonify(ok=False, error=f"Too many invalid API tokens. {_try_again(wait)}"),
+                    429, {"Retry-After": str(wait)})
         found = users.user_for_token(token)
         if not found:
+            users.record_token_failure(ip)
             return jsonify(ok=False, error="Invalid API token."), 401
+        users.clear_token_failures(ip)
         g.user, _, g.token = found
         g.is_admin = bool(users.get(g.user).get("admin"))
         if request.method not in ("GET", "HEAD", "OPTIONS") and not g.token.get("write"):
@@ -350,6 +357,11 @@ def _login(name):
     session["ver"] = users.get(name).get("session_version", 1)
 
 
+def _try_again(wait):
+    """The end of a lockout message, for a wait in seconds."""
+    return f"Try again in {wait // 60 + 1} minutes."
+
+
 def _safe_next(target):
     """Only follow same-site relative redirects after login."""
     if target and target.startswith("/") and not target.startswith("//") and "\\" not in target:
@@ -388,14 +400,15 @@ def login():
         ip = client_ip()
         wait = users.locked_out(ip, name)
         if wait:
-            flash(f"Too many failed logins. Try again in {wait // 60 + 1} minutes.", "error")
-        elif users.verify(name, request.form.get("password", "")):
+            flash(f"Too many failed logins. {_try_again(wait)}", "error")
+            return (render_template("login.html", mode="login", next=request.values.get("next", "")),
+                    429, {"Retry-After": str(wait)})
+        if users.verify(name, request.form.get("password", "")):
             users.clear_failures(ip, name)
             _login(name)
             return redirect(_safe_next(request.form.get("next")))
-        else:
-            users.record_failure(ip, name)
-            flash("Wrong username or password.", "error")
+        users.record_failure(ip, name)
+        flash("Wrong username or password.", "error")
     return render_template("login.html", mode="login", next=request.values.get("next", ""))
 
 
@@ -411,7 +424,13 @@ def first_account():
     if users.has_users():
         return redirect(url_for("login"))
     if request.method == "POST":
+        ip = client_ip()
+        wait = users.locked_out(ip)
+        if wait:
+            flash(f"Too many wrong setup codes. {_try_again(wait)}", "error")
+            return render_template("login.html", mode="first", next=""), 429, {"Retry-After": str(wait)}
         if not users.check_setup_code(request.form.get("setup_code")):
+            users.record_failure(ip)
             _log_setup_code()
             flash("Wrong setup code. It's printed in the app's log.", "error")
         elif request.form.get("password") != request.form.get("password2"):
@@ -436,7 +455,12 @@ def logout():
 @app.route("/account/password", methods=["POST"])
 def change_password():
     u = users.get(g.user)
-    if u.get("password_hash") and not users.verify(g.user, request.form.get("current", "")):
+    ip = client_ip()
+    wait = users.locked_out(ip, g.user) if u.get("password_hash") else 0
+    if wait:
+        flash(f"Too many wrong passwords. {_try_again(wait)}", "error")
+    elif u.get("password_hash") and not users.verify(g.user, request.form.get("current", "")):
+        users.record_failure(ip, g.user)
         flash("The current password is wrong.", "error")
     elif request.form.get("password") != request.form.get("password2"):
         flash("The new passwords don't match.", "error")

@@ -75,6 +75,27 @@ def test_lockout_blocks_even_correct_password(anon):
     assert r.status_code != 302
     with anon.session_transaction() as s:
         assert "user" not in s
+    assert r.status_code == 429 and int(r.headers["Retry-After"]) > 0
+
+
+def test_wrong_setup_codes_are_throttled(data_dir):
+    c = appmod.app.test_client()
+    with c.session_transaction() as s:
+        s["csrf"] = "t"
+    form = {"username": "alice", "password": "correct horse", "password2": "correct horse", "csrf_token": "t"}
+    for _ in range(users.MAX_FAILURES["ip"]):
+        assert c.post("/setup/account", data={**form, "setup_code": "nope"}).status_code == 200
+    r = c.post("/setup/account", data={**form, "setup_code": users.setup_code()})
+    assert r.status_code == 429 and not users.has_users()
+
+
+def test_wrong_current_passwords_are_throttled(client):
+    form = {"password": "brand new pass", "password2": "brand new pass", "csrf_token": "t"}
+    for _ in range(users.MAX_FAILURES["user"]):
+        client.post("/account/password", data={**form, "current": "nope"})
+    client.post("/account/password", data={**form, "current": "correct horse"})
+    assert users.verify("alice", "correct horse")
+    assert users.locked_out("9.9.9.9", "alice") > 0  # the login is locked too
 
 
 @pytest.mark.parametrize("target, ok", [

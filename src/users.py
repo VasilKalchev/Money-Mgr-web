@@ -252,12 +252,16 @@ def _touch_token(name, tid, t):
 
 
 # ---------------------------------------------------------------------------
-# Login throttling (in-process, fine for the single gunicorn worker)
+# Throttling of failed logins and API tokens (in-process, fine for the
+# single gunicorn worker)
 # ---------------------------------------------------------------------------
 
-# Failures allowed per LOCKOUT_SECONDS window. The per-IP limit is looser:
-# behind a reverse proxy every request has the proxy's address.
-MAX_FAILURES = {"user": 5, "ip": 20}
+# Failures allowed per LOCKOUT_SECONDS window, per username ("user") and per
+# client address. The per-address limits are looser: behind a reverse proxy
+# every request has the proxy's address unless it's in MMW_TRUSTED_PROXIES.
+# Wrong API tokens count apart from wrong passwords ("token" vs "ip"), so a
+# script left with a revoked token doesn't lock its owner out of the pages.
+MAX_FAILURES = {"user": 5, "ip": 20, "token": 20}
 LOCKOUT_SECONDS = 15 * 60
 _failures = {}  # (kind, value) -> [timestamps]
 _fail_lock = threading.Lock()
@@ -267,27 +271,57 @@ def _recent(key, now):
     return [t for t in _failures.get(key, []) if now - t < LOCKOUT_SECONDS]
 
 
-def locked_out(ip, name):
-    """Seconds until another attempt is allowed for this IP or this
-    username, or 0."""
+def _keys(ip, name):
+    return [("ip", ip)] + ([("user", normalize(name))] if name is not None else [])
+
+
+def _wait(keys):
+    """Seconds until another attempt is allowed under every key, or 0."""
     now = time.time()
     with _fail_lock:
         waits = []
-        for key in (("ip", ip), ("user", normalize(name))):
+        for key in keys:
             recent, limit = _recent(key, now), MAX_FAILURES[key[0]]
             if len(recent) >= limit:
                 waits.append(LOCKOUT_SECONDS - (now - recent[-limit]))
         return int(max(waits)) + 1 if waits else 0
 
 
-def record_failure(ip, name):
+def _record(keys):
     now = time.time()
     with _fail_lock:
-        for key in (("ip", ip), ("user", normalize(name))):
+        for key in keys:
             _failures[key] = _recent(key, now) + [now]
 
 
-def clear_failures(ip, name):
+def _clear(keys):
     with _fail_lock:
-        _failures.pop(("ip", ip), None)
-        _failures.pop(("user", normalize(name)), None)
+        for key in keys:
+            _failures.pop(key, None)
+
+
+def locked_out(ip, name=None):
+    """Seconds until another password (or setup code) attempt is allowed
+    for this IP or this username, or 0. Without a name, the IP alone."""
+    return _wait(_keys(ip, name))
+
+
+def record_failure(ip, name=None):
+    _record(_keys(ip, name))
+
+
+def clear_failures(ip, name=None):
+    _clear(_keys(ip, name))
+
+
+def token_locked_out(ip):
+    """Seconds until this IP may try an API token again, or 0."""
+    return _wait([("token", ip)])
+
+
+def record_token_failure(ip):
+    _record([("token", ip)])
+
+
+def clear_token_failures(ip):
+    _clear([("token", ip)])

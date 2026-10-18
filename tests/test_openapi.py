@@ -107,5 +107,9 @@ def test_errors_match_spec(spec, api):
     check(spec, r, "/transactions", "post", 400)
     check(spec, api.get("categories?show_deleted=x"), "/categories", "get", 400)
     check(spec, api.get("status", token="mmw_x_y"), "/status", "get", 401)
+    for _ in range(users.MAX_FAILURES["token"]):
+        api.get("status", token="mmw_x_y")
+    check(spec, api.get("accounts"), "/accounts", "get", 429)
+    users.clear_token_failures("127.0.0.1")
     ro = users.create_token("alice", "ro")
     check(spec, api.delete("transactions/t1", token=ro), "/transactions/{uid}", "delete", 403)

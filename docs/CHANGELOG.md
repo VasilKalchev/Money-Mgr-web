@@ -20,6 +20,11 @@ Notable changes to Money Mgr web. The format follows
 - A transfer's accounts can be changed, in the app, the editor and the API
   (`account` and the new `to_account` on `PATCH /transactions/{uid}`).
   Both rows follow, and a fee moves with the sending account.
+- Invalid API tokens are throttled: after 20 from one address within 15
+  minutes, API calls from it get 429 with `Retry-After` until the window
+  passes. They count apart from failed logins.
+- Wrong setup codes and wrong current passwords on a password change are
+  throttled like failed logins. A locked-out login now answers 429.
 
 ### Fixed
 
