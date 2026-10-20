@@ -1812,6 +1812,20 @@ def v1_categories():
     return jsonify(ok=True, income=income, expense=expense)
 
 
+@app.route("/api/v1/balances")
+def v1_balances():
+    """Each account's balance after every live row up to at (Unix ms; now
+    without it), in the account's currency (see reads.SIGNED_AMOUNT)."""
+    at = _int_arg("at", None, 0)
+    if at is None:
+        at = int(time.time() * 1000)
+    with read_db() as con:
+        rows = reads.account_balances(con, at)
+    # Not rounded to the currency's decimals, see app_sums().
+    return jsonify(ok=True, at=at, balances=[{"account": r["uid"], "balance": round(r["balance"], 6),
+                                              "currency": r["ISO"]} for r in rows])
+
+
 @app.route("/api/v1/currencies")
 def v1_currencies():
     with read_db() as con:

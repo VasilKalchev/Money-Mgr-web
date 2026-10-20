@@ -72,6 +72,8 @@ def test_reads_match_spec(spec, api):
     check(spec, api.get("categories"), "/categories", "get", 200)
     check(spec, api.get("categories?show_deleted=show"), "/categories", "get", 200)
     check(spec, api.get("currencies"), "/currencies", "get", 200)
+    check(spec, api.get("balances"), "/balances", "get", 200)
+    check(spec, api.get("balances?at=1704067200000"), "/balances", "get", 200)
     # every row kind: deleted, mirror, income and expense
     check(spec, api.get("transactions?show_deleted=show&show_mirror=show"), "/transactions", "get", 200)
     check(spec, api.get("transactions/t5"), "/transactions/{uid}", "get", 200)
@@ -106,6 +108,7 @@ def test_errors_match_spec(spec, api):
     r = api.post("transactions", {"transactions": [{"type": "gift"}]})
     check(spec, r, "/transactions", "post", 400)
     check(spec, api.get("categories?show_deleted=x"), "/categories", "get", 400)
+    check(spec, api.get("balances?at=x"), "/balances", "get", 400)
     check(spec, api.get("status", token="mmw_x_y"), "/status", "get", 401)
     for _ in range(users.MAX_FAILURES["token"]):
         api.get("status", token="mmw_x_y")

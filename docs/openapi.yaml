@@ -127,6 +127,54 @@ paths:
         "429": {$ref: "#/components/responses/TooManyFailures"}
         "409": {$ref: "#/components/responses/NoDatabase"}
 
+  /balances:
+    get:
+      tags: [Reference data]
+      operationId: listBalances
+      summary: Each account's balance at a time
+      description: |
+        Every account's balance in its own currency, counted as the app
+        counts it, from the live (not deleted) transactions whose
+        `timestamp_ms` is at or before `at`: income and balance increases
+        add, expenses and balance decreases subtract (a decrease with a
+        negative amount adds), and a transfer takes its amount from the
+        sending account and adds the mirror's, what arrived in the receiving
+        account's currency. An account's opening balance is an increase.
+
+        Without `at`, rows dated later than now aren't counted yet, so this
+        can differ from the `balance` of `/accounts`, which counts every
+        row. Deleted and hidden accounts are listed too.
+      parameters:
+        - name: at
+          in: query
+          description: Unix time in milliseconds. Defaults to now.
+          schema: {type: integer, minimum: 0}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, at, balances]
+                properties:
+                  ok: {const: true}
+                  at:
+                    type: integer
+                    description: The time counted to, `at` or now.
+                  balances:
+                    type: array
+                    description: In the app's group and account order.
+                    items: {$ref: "#/components/schemas/Balance"}
+              example:
+                ok: true
+                at: 1700000000000
+                balances: [{account: "4", balance: 1234.5, currency: EUR}]
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/TooManyFailures"}
+        "409": {$ref: "#/components/responses/NoDatabase"}
+
   /currencies:
     get:
       tags: [Reference data]
@@ -540,6 +588,20 @@ components:
         status:
           type: string
           enum: [normal, hidden, deleted, other]
+
+    Balance:
+      type: object
+      required: [account, balance, currency]
+      properties:
+        account:
+          type: string
+          description: Account uid.
+        balance:
+          type: number
+          description: In the account's currency, 0 without transactions.
+        currency:
+          type: [string, "null"]
+          description: The account's currency (ISO code).
 
     Category:
       type: object

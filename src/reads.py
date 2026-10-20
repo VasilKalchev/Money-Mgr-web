@@ -37,20 +37,26 @@ def get_accounts(con):
     """)
 
 
+# A row's effect on its account's balance, in the account's currency, as the
+# app counts it: income, increases and a transfer's receiving row (its
+# mirror, which holds what arrived) add; expenses, decreases and a transfer's
+# sending row subtract. A decrease with a negative amount so adds.
+SIGNED_AMOUNT = """CASE i.DO_TYPE
+    WHEN '0' THEN i.AMOUNT_ACCOUNT WHEN '7' THEN i.AMOUNT_ACCOUNT WHEN '4' THEN i.AMOUNT_ACCOUNT
+    WHEN '1' THEN -i.AMOUNT_ACCOUNT WHEN '8' THEN -i.AMOUNT_ACCOUNT WHEN '3' THEN -i.AMOUNT_ACCOUNT
+    ELSE 0 END"""
+
+
 def get_account_rows(con):
     """Every account with its group, currency, live-row count and balance,
     in the app's group/account order."""
-    return _rows(con, """
+    return _rows(con, f"""
         SELECT a.uid, a.NIC_NAME, a.currencyUid AS currency_uid, c.ISO, g.uid AS group_uid, g.ACC_GROUP_NAME,
                a.ORDERSEQ, a.TYPE AS account_type, a.ZDATA AS account_flags,
                a.CARD_ACCOUNT_NAME,
                datetime(CAST(a.A_UTIME AS INTEGER) / 1000, 'unixepoch', 'localtime') AS updated_str,
                COUNT(i.uid) AS tx_count,
-               ROUND(SUM(CASE i.DO_TYPE
-                   WHEN '0' THEN i.AMOUNT_ACCOUNT
-                   WHEN '7' THEN i.AMOUNT_ACCOUNT
-                   WHEN '4' THEN i.AMOUNT_ACCOUNT
-                   ELSE -i.AMOUNT_ACCOUNT END), 2) AS balance
+               ROUND(SUM({SIGNED_AMOUNT}), 2) AS balance
         FROM ASSETS a
         LEFT JOIN CURRENCY c ON c.uid = a.currencyUid
         LEFT JOIN ASSETGROUP g ON g.uid = a.groupUid
@@ -58,6 +64,22 @@ def get_account_rows(con):
         GROUP BY a.uid
         ORDER BY g.ORDERSEQ, a.ORDERSEQ, a.NIC_NAME
     """)
+
+
+def account_balances(con, at):
+    """Every account's balance after its live rows dated (ZDATE) at or
+    before at (Unix ms), in its own currency: rows of uid, ISO and balance
+    (0 with no rows), in the app's group/account order."""
+    return _rows(con, f"""
+        SELECT a.uid, c.ISO, IFNULL(b.balance, 0.0) AS balance
+        FROM ASSETS a
+        LEFT JOIN CURRENCY c ON c.uid = a.currencyUid
+        LEFT JOIN ASSETGROUP g ON g.uid = a.groupUid
+        LEFT JOIN (SELECT i.assetUid, SUM({SIGNED_AMOUNT}) AS balance FROM INOUTCOME i
+                   WHERE i.IS_DEL = 0 AND CAST(i.ZDATE AS INTEGER) <= ?
+                   GROUP BY i.assetUid) b ON b.assetUid = a.uid
+        ORDER BY g.ORDERSEQ, a.ORDERSEQ, a.NIC_NAME
+    """, (at,))
 
 
 def get_asset_groups(con):

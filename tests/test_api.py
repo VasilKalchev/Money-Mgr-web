@@ -699,3 +699,41 @@ def test_batch_post_limit_and_token(api):
 def test_batch_patch_needs_a_write_token(api):
     ro = users.create_token("alice", "ro")
     assert api.patch("transactions", {"changes": [{"uid": "t1", "note": "x"}]}, token=ro).status_code == 403
+
+
+# -- balances ------------------------------------------------------------------------
+
+def balances(api, qs=""):
+    r = api.get("balances" + qs)
+    assert r.status_code == 200, r.get_json()
+    return {b["account"]: b["balance"] for b in r.get_json()["balances"]}
+
+
+def test_balances_count_as_the_app(api):
+    # a1: -10 - 25.5 + 50 (a mirror); t5 is deleted. a2: 1000 - 7.
+    assert balances(api) == {"a1": 14.5, "a2": 993}
+    assert api.get("balances").get_json()["balances"][0] == {"account": "a1", "balance": 14.5, "currency": "EUR"}
+    mmbak.add_tx(db_path(), "inc", do_type="7", amount=100, ctg="-4")
+    mmbak.add_tx(db_path(), "dec", do_type="8", amount=30, ctg="-4")
+    mmbak.add_tx(db_path(), "neg", do_type="8", amount=-5, ctg="-4")  # a decrease that adds
+    api.post("transactions", {"type": "transfer", "account": "a1", "to_account": "a2", "amount": 20, "to_amount": 22,
+                              "date": "2024-05-01"})
+    assert balances(api) == {"a1": 14.5 + 100 - 30 + 5 - 20, "a2": 993 + 22}
+    assert balances(api) == {a["uid"]: a["balance"] for a in api.get("accounts").get_json()["accounts"]}
+
+
+def test_balances_at(api):
+    first = 1704067200000  # t1's time; t2 is a second later
+    assert balances(api, f"?at={first}") == {"a1": -10, "a2": 0}
+    assert balances(api, f"?at={first + 1000}") == {"a1": -35.5, "a2": 0}
+    assert balances(api, "?at=0") == {"a1": 0, "a2": 0}
+    assert api.get(f"balances?at={first}").get_json()["at"] == first
+    # Without at, now: a row dated later isn't counted yet.
+    mmbak.add_tx(db_path(), "later", amount=1, zdate=int(datetime(2999, 1, 1).timestamp() * 1000))
+    assert balances(api)["a1"] == 14.5
+    assert abs(api.get("balances").get_json()["at"] - datetime.now().timestamp() * 1000) < 60000
+
+
+@pytest.mark.parametrize("qs", ["at=x", "at=-1", "at=1.5"])
+def test_balances_rejects_a_bad_at(api, qs):
+    assert api.get(f"balances?{qs}").status_code == 400
