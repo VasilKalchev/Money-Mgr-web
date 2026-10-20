@@ -426,6 +426,80 @@ paths:
         "403": {$ref: "#/components/responses/ReadOnly"}
         "409": {$ref: "#/components/responses/NoDatabase"}
 
+  /transactions/batch:
+    post:
+      tags: [Transactions]
+      operationId: batchTransactions
+      summary: Add, change and delete transactions at once, all or none
+      description: |
+        Up to 1000 operations, applied in list order in one database
+        transaction, each as its single request does it:
+
+        - `create`: `transaction` holds what a POST of one transaction takes.
+        - `update`: `uid`, `set` with what a PATCH of `/transactions/{uid}`
+          changes, and `expect`.
+        - `delete`: `uid` and `expect`; deletes as the DELETE does.
+
+        `expect` (optional) holds field values, as GET returns them, that
+        the transaction must have when its operation comes, after the
+        operations before it, or nothing is written. With `updated_ms` in
+        it, an operation applies only if the row hasn't changed since it was
+        read. A transfer behaves as in the single requests: an update of
+        either row reaches the other one, and a delete takes both rows and
+        the fee. A change that can't be made in place (to or from a
+        transfer) is a delete and a create in the same batch.
+
+        If any operation fails, nothing is written, and the error lists every
+        failing operation with its reason and the status its single request
+        would have answered. The answer is 400 when any operation is
+        invalid, else 412 when any `expect` isn't met, else 404 (a `uid` not
+        found).
+
+        Success returns `results`, one per operation in order, with the rows
+        as the whole batch left them: a created row with its new uid, an
+        updated row with its new `updated_ms`, and a deleted row (marked
+        `deleted`) with the uids of every row it took with it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OperationBatch"}
+            example:
+              operations:
+                - {op: update, uid: "101", set: {amount: 4.5, category: c61}, expect: {amount: 4}}
+                - {op: create, transaction: {type: expense, account: "4", amount: 3, category: c3,
+                                             date: "2026-10-02", time: "18:05", note: groceries}}
+                - {op: delete, uid: "102", expect: {updated_ms: 1700000000000}}
+      responses:
+        "200":
+          description: Every operation done
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OperationBatchResponse"}
+        "400":
+          description: |
+            Invalid input, or an operation was; nothing was written. `errors`
+            lists the failing operations.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchError"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "429": {$ref: "#/components/responses/TooManyFailures"}
+        "403": {$ref: "#/components/responses/ReadOnly"}
+        "404":
+          description: A `uid` wasn't found, and no `expect` failed; nothing was written.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchError"}
+        "409": {$ref: "#/components/responses/NoDatabase"}
+        "412":
+          description: |
+            An `expect` wasn't met, and every operation was valid; nothing was
+            written.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchError"}
+
   /transactions/{uid}:
     parameters:
       - name: uid
@@ -827,14 +901,16 @@ components:
             On the sending row of a transfer: 0 or more, the mirror's amount,
             in the destination account's currency.
           type: [number, string]
-        expect:
-          type: object
-          description: |
-            Field values, named and written as a `Transaction` shows them
-            (`type` by name, `category_uid` for the category), that the
-            transaction must have before the change. Numbers match within
-            rounding error.
-          example: {type: expense, amount: 12.3, entered_amount: 24.06}
+        expect: {$ref: "#/components/schemas/Expect"}
+
+    Expect:
+      type: object
+      description: |
+        Field values, named and written as a `Transaction` shows them
+        (`type` by name, `category_uid` for the category), that the
+        transaction must have before the change. Numbers match within
+        rounding error.
+      example: {type: expense, amount: 12.3, entered_amount: 24.06}
 
     TransactionBatch:
       type: object
@@ -872,6 +948,66 @@ components:
                 $ref: "#/components/schemas/Transaction"
                 description: For a transfer, its other row.
 
+    OperationBatch:
+      type: object
+      required: [operations]
+      properties:
+        operations:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items:
+            oneOf:
+              - type: object
+                required: [op, transaction]
+                additionalProperties: false
+                properties:
+                  op: {const: create}
+                  transaction: {$ref: "#/components/schemas/NewTransaction"}
+              - type: object
+                required: [op, uid, set]
+                additionalProperties: false
+                properties:
+                  op: {const: update}
+                  uid: {type: string}
+                  set:
+                    minProperties: 1
+                    unevaluatedProperties: false
+                    allOf:
+                      - {$ref: "#/components/schemas/TransactionFields"}
+                    not: {required: [expect]}
+                  expect: {$ref: "#/components/schemas/Expect"}
+              - type: object
+                required: [op, uid]
+                additionalProperties: false
+                properties:
+                  op: {const: delete}
+                  uid: {type: string}
+                  expect: {$ref: "#/components/schemas/Expect"}
+
+    OperationBatchResponse:
+      type: object
+      required: [ok, results]
+      properties:
+        ok: {const: true}
+        results:
+          type: array
+          description: |
+            One per operation, in order, with the rows as the whole batch
+            left them.
+          items:
+            type: object
+            required: [transaction]
+            properties:
+              transaction: {$ref: "#/components/schemas/Transaction"}
+              mirror:
+                $ref: "#/components/schemas/Transaction"
+                description: For a created or updated transfer, its other row.
+              deleted:
+                type: array
+                description: For a delete, the uids of every row marked deleted.
+                items: {type: string}
+
     BatchError:
       type: object
       required: [ok, error]
@@ -887,13 +1023,13 @@ components:
             properties:
               index:
                 type: integer
-                description: The item's place in `changes` or `transactions`, from 0.
+                description: The item's place in `changes`, `transactions` or `operations`, from 0.
               uid:
                 type: [string, "null"]
-                description: The change's `uid`; null for a new transaction.
+                description: The item's `uid`; null for a new transaction.
               status:
                 type: integer
-                description: What a single PATCH or POST would have answered (400, 404 or 412).
+                description: What its single PATCH, POST or DELETE would have answered (400, 404 or 412).
               error: {type: string}
 
   responses:

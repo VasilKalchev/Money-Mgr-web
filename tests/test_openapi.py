@@ -52,7 +52,7 @@ def request_schema(spec, path, method):
 
 
 def test_request_examples_fit_their_schemas(spec):
-    for path, method in (("/transactions", "patch"), ("/transactions/{uid}", "patch")):
+    for path, method in (("/transactions", "patch"), ("/transactions/{uid}", "patch"), ("/transactions/batch", "post")):
         media = spec["paths"][path][method]["requestBody"]["content"]["application/json"]
         assert request_schema(spec, path, method).is_valid(media["example"]), (path, method)
     batch = request_schema(spec, "/transactions", "patch")
@@ -64,6 +64,11 @@ def test_request_examples_fit_their_schemas(spec):
     for name, ex in examples.items():
         assert add.is_valid(ex["value"]), name
     assert not add.is_valid({"transactions": []})
+    ops = request_schema(spec, "/transactions/batch", "post")
+    assert not ops.is_valid({"operations": [{"op": "update", "uid": "t1", "amount": 4}]})
+    assert not ops.is_valid({"operations": [{"op": "update", "uid": "t1", "set": {"note": "x", "expect": {}}}]})
+    assert not ops.is_valid({"operations": [{"op": "delete"}]})
+    assert ops.is_valid({"operations": [{"op": "delete", "uid": "t1", "expect": {"updated_ms": 1}}]})
 
 
 def test_reads_match_spec(spec, api):
@@ -94,6 +99,11 @@ def test_writes_match_spec(spec, api):
     r = api.post("transactions", {"type": "balance_increase", "account": "a1", "amount": 1, "date": "2025-01-01"})
     check(spec, r, "/transactions", "post", 201)
     assert r.get_json()["transaction"]["category_uid"] == "-4"
+    r = api.post("transactions/batch", {"operations": [
+        {"op": "create", "transaction": {"type": "transfer", "account": "a1", "to_account": "a2", "amount": 9}},
+        {"op": "update", "uid": "t1", "set": {"note": "w"}, "expect": {"note": "y"}},
+        {"op": "delete", "uid": "t2"}]})
+    check(spec, r, "/transactions/batch", "post", 200)
 
 
 def test_errors_match_spec(spec, api):
@@ -109,6 +119,11 @@ def test_errors_match_spec(spec, api):
     check(spec, r, "/transactions", "post", 400)
     check(spec, api.get("categories?show_deleted=x"), "/categories", "get", 400)
     check(spec, api.get("balances?at=x"), "/balances", "get", 400)
+    for status, op in ((400, {"op": "update", "uid": "t1", "set": {}}),
+                       (404, {"op": "delete", "uid": "nope"}),
+                       (412, {"op": "delete", "uid": "t1", "expect": {"note": "?"}})):
+        r = api.post("transactions/batch", {"operations": [op]})
+        check(spec, r, "/transactions/batch", "post", status)
     check(spec, api.get("status", token="mmw_x_y"), "/status", "get", 401)
     for _ in range(users.MAX_FAILURES["token"]):
         api.get("status", token="mmw_x_y")

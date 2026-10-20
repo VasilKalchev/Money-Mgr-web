@@ -701,6 +701,102 @@ def test_batch_patch_needs_a_write_token(api):
     assert api.patch("transactions", {"changes": [{"uid": "t1", "note": "x"}]}, token=ro).status_code == 403
 
 
+# -- the mixed batch --------------------------------------------------------------
+
+def batch(api, *operations, **kw):
+    return api.post("transactions/batch", {"operations": list(operations)}, **kw)
+
+
+def test_batch_creates_updates_and_deletes_in_order(api):
+    t2 = api.get("transactions/t2").get_json()["transaction"]
+    r = batch(api,
+              {"op": "update", "uid": "t1", "set": {"amount": 4.5, "category": "c-fun"}, "expect": {"amount": 10}},
+              {"op": "create", "transaction": {"type": "expense", "account": "a1", "amount": 3,
+                                               "category": "c-food", "date": "2024-01-05", "note": "new"}},
+              {"op": "delete", "uid": "t2", "expect": {"updated_ms": t2["updated_ms"]}},
+              {"op": "update", "uid": "t1", "set": {"note": "second"}, "expect": {"amount": 4.5}})
+    assert r.status_code == 200, r.get_json()
+    res = r.get_json()["results"]
+    new = res[1]["transaction"]
+    assert [x["transaction"]["uid"] for x in res] == ["t1", new["uid"], "t2", "t1"]
+    assert res[0]["transaction"]["note"] == "second"  # rows as the whole batch left them
+    assert (res[0]["transaction"]["amount"], res[0]["transaction"]["category_uid"]) == (4.5, "c-fun")
+    assert res[0]["transaction"]["updated_ms"] > t2["updated_ms"]
+    assert (new["note"], new["amount"], new["deleted"]) == ("new", 3, False) and row(new["uid"])["ZCONTENT"] == "new"
+    assert res[2]["deleted"] == ["t2"] and res[2]["transaction"]["deleted"] and row("t2")["IS_DEL"] == 1
+    assert "mirror" not in res[0] and "deleted" not in res[0]
+    assert count() == 7
+    assert {"t1", "t2", new["uid"]} <= set(stamped())
+
+
+def test_batch_transfers_behave_as_the_single_calls(api):
+    tr = api.post("transactions", {"type": "transfer", "account": "a1", "to_account": "a2", "amount": 20}).get_json()
+    sending, mirror = tr["transaction"]["uid"], tr["mirror"]["uid"]
+    r = batch(api, {"op": "update", "uid": sending, "set": {"note": "rent", "to_amount": 22}})
+    assert r.status_code == 200 and r.get_json()["results"][0]["mirror"]["uid"] == mirror
+    assert (row(mirror)["ZCONTENT"], row(mirror)["AMOUNT_ACCOUNT"]) == ("rent", 22)
+    # A transfer becomes an expense: deleted and added again in one go.
+    r = batch(api, {"op": "delete", "uid": mirror, "expect": {"type": "transfer_mirror"}},
+              {"op": "create", "transaction": {"type": "expense", "account": "a1", "amount": 20, "category": "c-fun"}})
+    assert r.status_code == 200, r.get_json()
+    assert sorted(r.get_json()["results"][0]["deleted"]) == sorted([sending, mirror])
+    assert row(sending)["IS_DEL"] == row(mirror)["IS_DEL"] == 1
+
+
+def test_batch_is_all_or_nothing(api):
+    before = {u: dict(row(u)) for u in ("t1", "t2", "t3")}
+    r = batch(api,
+              {"op": "create", "transaction": {"type": "expense", "account": "a1", "amount": 1, "category": "c-fun"}},
+              {"op": "update", "uid": "t1", "set": {"note": "fine"}},
+              {"op": "update", "uid": "t2", "set": {"amount": "abc"}},
+              {"op": "delete", "uid": "t3", "expect": {"note": "not this"}},
+              {"op": "delete", "uid": "nope"},
+              {"op": "create", "transaction": {"type": "gift"}},
+              {"op": "rename", "uid": "t1"},
+              {"op": "update", "uid": "t1", "amount": 4},
+              {"op": "update", "uid": "t1", "set": {"note": "x", "expect": {"note": "fine"}}},
+              {"op": "delete"},
+              "junk")
+    assert r.status_code == 400
+    d = r.get_json()
+    assert d["error"] == "9 of 11 operations failed; nothing was written"
+    assert [(e["index"], e["uid"], e["status"]) for e in d["errors"]] == [
+        (2, "t2", 400), (3, "t3", 412), (4, "nope", 404), (5, None, 400), (6, "t1", 400), (7, "t1", 400),
+        (8, "t1", 400), (9, None, 400), (10, None, 400)]
+    assert d["errors"][5]["error"] == "update doesn't take: amount"
+    assert {u: dict(row(u)) for u in before} == before and count() == 6
+    assert not stamped()
+
+
+def test_batch_tells_a_failed_expect_from_bad_input(api):
+    def status(*ops):
+        r = batch(api, {"op": "update", "uid": "t1", "set": {"note": "x"}}, *ops)
+        assert row("t1")["ZCONTENT"] == "lunch"
+        return r.status_code, [e["status"] for e in r.get_json()["errors"]]
+
+    stale = {"op": "update", "uid": "t2", "set": {"note": "y"}, "expect": {"note": "old"}}
+    gone = {"op": "delete", "uid": "nope", "expect": {"note": "old"}}
+    bad = {"op": "update", "uid": "t3", "set": {"bogus": 1}}
+    assert status(stale) == (412, [412])
+    assert status(stale, gone) == (412, [412, 404])
+    assert status(gone) == (404, [404])
+    assert status(stale, bad) == (400, [412, 400])
+
+
+@pytest.mark.parametrize("body", [{}, {"operations": []}, {"operations": {"op": "delete", "uid": "t1"}},
+                                  {"operations": "t1"}])
+def test_batch_rejects(api, body):
+    assert api.post("transactions/batch", body).status_code == 400
+
+
+def test_batch_limit_and_token(api):
+    op = {"op": "update", "uid": "t1", "set": {"note": "x"}}
+    assert batch(api, *[op] * 1001).status_code == 400
+    ro = users.create_token("alice", "ro")
+    assert batch(api, op, token=ro).status_code == 403
+    assert row("t1")["ZCONTENT"] == "lunch"
+
+
 # -- balances ------------------------------------------------------------------------
 
 def balances(api, qs=""):

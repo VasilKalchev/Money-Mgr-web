@@ -1867,7 +1867,7 @@ def v1_transaction(uid):
     return jsonify(ok=True, transaction=tx)
 
 
-def _v1_add(con, data, lookups=None):
+def _v1_add(con, data):
     """One POST's transaction on con: the add form's fields, type may also
     be a name, and a missing date means now. Returns (its uid, the
     transfer's other row's uid or None)."""
@@ -1891,7 +1891,7 @@ def v1_add_transaction():
     mirror."""
     data = _json_body()
     if "transactions" in data:
-        return jsonify(ok=True, results=_v1_batch(data["transactions"], "transactions", _v1_add)), 201
+        return jsonify(ok=True, results=_v1_batch(data["transactions"], "transactions", _v1_batch_add)), 201
     with write_db() as con:
         uid, mirror_uid = _v1_add(con, data)
         out = {"ok": True, "transaction": _v1_get_transaction(con, uid)}
@@ -1921,12 +1921,18 @@ def _batch_uid(item):
     return item.get("uid") if isinstance(item, dict) else None
 
 
-def _v1_batch(items, name, apply, uid_of=lambda item: None):
-    """Several writes as one request: apply(con, item, lookups) -> (uid,
-    other transfer row's uid or None) for each item, in list order, and all
-    of them or none. A refusal lists every item that failed, with its
-    uid_of() and the status the single request would have answered. Returns
-    the results, rows as the whole batch left them."""
+def _v1_written(uid, mirror_uid=None, **extra):
+    """A batch item's result: the uids of the rows _v1_batch reads back as
+    transaction and mirror, and any other values as they are."""
+    return {"transaction": uid, **({"mirror": mirror_uid} if mirror_uid else {}), **extra}
+
+
+def _v1_batch(items, name, apply, uid_of=lambda item: None, status=lambda errors: 400):
+    """Several writes as one request: apply(con, item, lookups) ->
+    _v1_written() for each item, in list order, and all of them or none. A
+    refusal is answered with status(errors) and lists every item that
+    failed, with its uid_of() and the status the single request would have
+    answered. Returns the results, rows as the whole batch left them."""
     if not isinstance(items, list) or not items:
         raise ApiError(f"send {name}, a list of {name}")
     if len(items) > V1_BATCH_LIMIT:
@@ -1945,16 +1951,22 @@ def _v1_batch(items, name, apply, uid_of=lambda item: None):
                 errors.append({"index": i, "uid": uid_of(item), "status": e.status, "error": e.message})
             con.execute("RELEASE item")
         if errors:
-            raise ApiError(f"{len(errors)} of {len(items)} {name} failed; nothing was written", errors=errors)
-        rows = _v1_get_transactions(con, {u for pair in done for u in pair if u})
-    return [{"transaction": rows[u], **({"mirror": rows[m]} if m else {})} for u, m in done]
+            raise ApiError(f"{len(errors)} of {len(items)} {name} failed; nothing was written", status(errors),
+                           errors=errors)
+        read_back = ("transaction", "mirror")
+        rows = _v1_get_transactions(con, {r[k] for r in done for k in read_back if k in r})
+    return [{k: rows[v] if k in read_back else v for k, v in r.items()} for r in done]
+
+
+def _v1_batch_add(con, data, lookups):
+    return _v1_written(*_v1_add(con, data))
 
 
 def _v1_batch_change(con, change, lookups):
     uid = _batch_uid(change)
     if not isinstance(uid, str):
         raise ApiError("each change needs the uid of its transaction")
-    return uid, _v1_apply_change(con, uid, {k: v for k, v in change.items() if k != "uid"}, lookups)
+    return _v1_written(uid, _v1_apply_change(con, uid, {k: v for k, v in change.items() if k != "uid"}, lookups))
 
 
 @app.route("/api/v1/transactions", methods=["PATCH"])
@@ -1963,6 +1975,50 @@ def v1_edit_transactions():
     PATCH takes (see _v1_batch)."""
     return jsonify(ok=True, results=_v1_batch(_json_body().get("changes"), "changes", _v1_batch_change,
                                                _batch_uid))
+
+
+# What each operation of the mixed batch takes besides op.
+V1_BATCH_OPS = {"create": {"transaction"}, "update": {"uid", "set", "expect"}, "delete": {"uid", "expect"}}
+
+
+def _v1_batch_op(con, op, lookups):
+    """One operation of the mixed batch: create (what a POST takes, as
+    transaction), update (a uid, what a PATCH takes as set, and expect) or
+    delete (a uid and expect), each as its single request does it."""
+    kind = op.get("op") if isinstance(op, dict) else None
+    if kind not in V1_BATCH_OPS:
+        raise ApiError("each operation needs op: create, update or delete")
+    unknown = set(op) - V1_BATCH_OPS[kind] - {"op"}
+    if unknown:
+        raise ApiError(f"{kind} doesn't take: {', '.join(sorted(unknown))}")
+    if kind == "create":
+        return _v1_written(*_v1_add(con, op.get("transaction")))
+    uid, expect = op.get("uid"), op.get("expect")
+    if not isinstance(uid, str):
+        raise ApiError(f"{kind} needs the uid of its transaction")
+    if kind == "update":
+        changes = op.get("set")
+        if not isinstance(changes, dict) or "expect" in changes:
+            raise ApiError("set must be an object of the fields to change, with expect beside it")
+        return _v1_written(uid, _v1_apply_change(con, uid, {**changes, "expect": expect}, lookups))
+    if expect is not None:
+        _v1_check_expect(con, uid, expect, lookups)
+    return _v1_written(uid, deleted=edits.delete_transaction(con, uid))
+
+
+def _v1_batch_status(errors):
+    """The mixed batch's answer to failed operations: 400 if any was
+    invalid, else 412 if any expect wasn't met, else 404 (a uid not found)."""
+    statuses = {e["status"] for e in errors}
+    return 400 if 400 in statuses else 412 if 412 in statuses else 404
+
+
+@app.route("/api/v1/transactions/batch", methods=["POST"])
+def v1_batch():
+    """Creates, updates and deletes in one database transaction, in list
+    order and all or none (see _v1_batch)."""
+    return jsonify(ok=True, results=_v1_batch(_json_body().get("operations"), "operations", _v1_batch_op,
+                                               _batch_uid, _v1_batch_status))
 
 
 @app.route("/api/v1/transactions/<uid>", methods=["DELETE"])

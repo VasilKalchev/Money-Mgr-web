@@ -11,6 +11,11 @@ Notable changes to Money Mgr web. The format follows
   sent as `{"transactions": [...]}`, in order and all or nothing, so the
   lines of a split payment are never half written. A refusal lists every
   transaction that failed and why.
+- API: `POST /transactions/batch` adds, changes and deletes transactions
+  in one request, up to 1000 operations in order and all or nothing, so a
+  group of rows can be rewritten as a whole. Deletes take `expect` too. A
+  refusal lists every operation that failed and answers 400 for invalid
+  input, else 412 for an `expect` not met, else 404 for a missing row.
 - API: `GET /balances` gives each account's balance, counted as the app
   counts it, now or at any time (`at`), in one query.
 - API: adding a transfer returns its other row as `mirror`.
