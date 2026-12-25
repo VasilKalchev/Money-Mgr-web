@@ -43,6 +43,11 @@ Notable changes to Money Mgr web. The format follows
   the add form too, and refuses one that isn't clear.
 - Modify balance took 1,234.56 or 1.234,56 as 1.234 and saved the
   difference to that. It reads the balance in the user's number format too.
+- A transfer opened from its receiving account in the app showed the
+  received amount as the sent one, and saving or copying it could write it
+  to the wrong side. It now opens as the same transfer from either side, and
+  one across currencies shows what was sent and what was received, each
+  editable.
 - Sync no longer deletes transactions, categories or accounts that are
   missing from the app's backup. The app never removes these rows (it
   marks them deleted), so a missing row is one the app never got, for

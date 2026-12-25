@@ -321,6 +321,19 @@ def other_leg(uid):
                                   "(SELECT txUidTrans FROM INOUTCOME WHERE uid = ?)", (uid, uid))[0]["uid"]
 
 
+def test_either_row_of_a_transfer_gives_its_sending_row_and_both_amounts(client):
+    uid = add_transfer(client)
+    other = other_leg(uid)
+    for opened in (uid, other):
+        t = get(client, f"/api/app/transactions/{opened}")["transaction"]
+        assert (t["uid"], t["type"], t["account"], t["to_account"]) == (uid, "3", "a1", "a2")
+        assert (t["amount"], t["currency"], t["to_amount"]) == (100, "cur-eur", 111.11)
+    # With its sending row deleted, the receiving one is shown as it is.
+    mmbak.execute(db_path(), "UPDATE INOUTCOME SET IS_DEL = 1 WHERE uid = ?", (uid,))
+    t = get(client, f"/api/app/transactions/{other}")["transaction"]
+    assert (t["uid"], t["type"], t["amount"], t["currency"], t["to_amount"]) == (other, "4", 111.11, "cur-usd", None)
+
+
 @pytest.mark.parametrize("leg", ["sending", "receiving"])
 @pytest.mark.parametrize("currency, rate", [("cur-eur", 1), ("cur-usd", 0.9)])
 def test_a_new_fee_goes_on_the_sending_account(client, leg, currency, rate):

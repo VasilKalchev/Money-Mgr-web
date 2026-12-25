@@ -1402,17 +1402,25 @@ def app_account(uid):
 def app_transaction(uid):
     """One transaction as the edit form shows it: its amount in its
     account's currency, and as entered (entered_currency: the currency's
-    uid), and a transfer's fee (null if none) in the sending account's."""
+    uid), and a transfer's fee (null if none) in the sending account's.
+    Either row of a transfer gives its sending row, with the amount that
+    arrived as to_amount (null if there is no other row)."""
     with read_db() as con:
         r = reads.get_transaction(con, uid)
         fee = reads.get_transfer_fee(con, uid) if r else None
+        other = reads.get_transaction(con, reads.transfer_other_uid(con, uid)) if r else None
     if not r:
         raise ApiError("not found", 404)
+    if other and (other["IS_DEL"] or 0) != (r["IS_DEL"] or 0):
+        other = None
+    if other and r["DO_TYPE"] == "4":
+        r, other = other, r
     return jsonify(ok=True, transaction={
         "fee": _num_or_none(fee["AMOUNT_ACCOUNT"]) if fee else None, "fee_category": fee["ctgUid"] if fee else "",
         "uid": r["uid"], "type": r["DO_TYPE"], "date": r["WDATE"], "time": (r["tx_time"] or "")[:5],
         "account": r["account_uid"], "to_account": r["to_account_uid"], "category": r["ctgUid"] or "",
         "amount": _num_or_none(r["AMOUNT_ACCOUNT"]), "currency": r["account_currency_uid"],
+        "to_amount": _num_or_none(other["AMOUNT_ACCOUNT"]) if other else None,
         "entered_amount": _num_or_none(r["IN_ZMONEY"]), "entered_currency": r["currency_uid"],
         "note": r["ZCONTENT"] or "", "description": r["ZDATA"] or "",
     })

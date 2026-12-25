@@ -183,3 +183,108 @@ def test_modify_balance_starts_with_the_balance_in_the_same_format(client):
     offered = modify_balance(client, "de-DE", "1")["offered"]
     assert offered == "993,00"
     assert modify_balance(client, "de-DE", offered)["sent"] == []
+
+
+# -- editing a transfer in the app -----------------------------------------------
+
+def add_transfer(client, to_account="a2", **extra):
+    """A transfer of 100 EUR from Wallet: (its sending row's uid, its
+    receiving one's)."""
+    r = client.post("/api/app/transactions", headers=client.csrf, json={
+        "type": "3", "account": "a1", "to_account": to_account, "amount": 100, "date": "2024-04-02", "time": "09:00",
+        **extra})
+    uid = r.get_json()["uid"]
+    [other] = mmbak.query(db_path(), "SELECT uid FROM INOUTCOME WHERE uid <> ? AND txUidTrans = "
+                                     "(SELECT txUidTrans FROM INOUTCOME WHERE uid = ?)", (uid, uid))
+    return uid, other["uid"]
+
+
+def edit_transfer(client, uid, edits):
+    """Open a transaction in the app's form, change it with JS `edits`, save
+    it and carry out what was sent: {shown, sent}."""
+    d = run_app(client, f"""
+        await openForm('edit', [{json.dumps(uid)}]);
+        const shown = {{ html: String($('#form').innerHTML), sent: padText('amount'),
+          received: showsReceived() ? padText('to_amount') : null }};
+        {edits}
+        await save(false);
+        return {{ shown, sent }};""", answers=[f"/api/app/transactions/{uid}"])
+    for request in d["sent"]:
+        write(client, request)
+    return d
+
+
+def amounts(uids):
+    rows = {r["uid"]: r["AMOUNT_ACCOUNT"] for r in mmbak.query(db_path(), "SELECT uid, AMOUNT_ACCOUNT FROM INOUTCOME")}
+    return tuple(rows[u] for u in uids)
+
+
+opened_from = pytest.mark.parametrize("row", [0, 1], ids=["sending", "receiving"])
+
+
+@opened_from
+@pytest.mark.parametrize("edits, expected", [
+    ("F.note = 'rent';", (100, 111.11)),
+    ("F.amount = '120';", (120, 111.11)),
+    ("F.to_amount = '110.50';", (100, 110.5)),
+    ("F.amount = '120'; F.to_amount = '133.20';", (120, 133.2)),
+])
+def test_edit_a_transfer_across_currencies(client, row, edits, expected):
+    uids = add_transfer(client)
+    assert amounts(uids) == (100, 111.11)
+    d = edit_transfer(client, uids[row], edits)
+    assert (d["shown"]["sent"], d["shown"]["received"]) == ("€ 100.00", "US$ 111.11")
+    assert "Received" in d["shown"]["html"] and len(d["sent"]) == 1
+    assert amounts(uids) == expected
+
+
+@opened_from
+def test_edit_a_transfer_in_one_currency(client, row):
+    mmbak.execute(db_path(), "UPDATE ASSETS SET currencyUid = 'cur-eur'")
+    uids = add_transfer(client)
+    d = edit_transfer(client, uids[row], "F.amount = '120';")
+    assert (d["shown"]["sent"], d["shown"]["received"]) == ("€ 100.00", None)
+    assert amounts(uids) == (120, 120)
+
+
+@opened_from
+def test_a_transfer_that_lost_money_on_the_way_keeps_both_amounts(client, row):
+    mmbak.execute(db_path(), "UPDATE ASSETS SET currencyUid = 'cur-eur'")
+    uids = add_transfer(client, to_amount=98)
+    assert edit_transfer(client, uids[row], "F.amount = '120';")["shown"]["received"] == "€ 98.00"
+    assert amounts(uids) == (120, 98)
+
+
+@opened_from
+def test_edit_the_accounts_of_a_transfer(client, row):
+    mmbak.execute(db_path(), "INSERT INTO ASSETS (NIC_NAME, uid, currencyUid, groupUid) "
+                             "VALUES ('Card', 'a3', 'cur-usd', 'g1')")
+    uids = add_transfer(client)
+    edit_transfer(client, uids[row], "F.to_account = 'a3';")
+    assert amounts(uids) == (100, 111.11)
+    assert [(r["assetUid"], r["toAssetUid"]) for u in uids for r in mmbak.query(
+        db_path(), "SELECT assetUid, toAssetUid FROM INOUTCOME WHERE uid = ?", (u,))] == [("a1", "a3"), ("a3", "a1")]
+
+
+@opened_from
+def test_copying_a_transfer_takes_the_sent_amount(client, row):
+    uids = add_transfer(client)
+    copied = run_app(client, f"""
+        await openForm('edit', [{json.dumps(uids[row])}]);
+        replaceRoute = () => {{}};
+        copy();
+        return pendingCopy;""", answers=[f"/api/app/transactions/{uids[row]}"])
+    assert (copied["account"], copied["to_account"], copied["amount"], copied["cur"]) == ("a1", "a2", "100.00", None)
+
+
+def test_a_receiving_row_without_its_sending_one_shows_its_own_currency(client):
+    uid, other = add_transfer(client)
+    mmbak.execute(db_path(), "DELETE FROM INOUTCOME WHERE uid = ?", (uid,))
+    d = edit_transfer(client, other, "F.amount = '120';")
+    assert (d["shown"]["sent"], d["shown"]["received"]) == ("US$ 111.11", None)
+    assert amounts([other]) == (120,)
+
+
+def test_a_received_amount_must_be_more_than_nothing(client):
+    uid, _ = add_transfer(client)
+    assert edit_transfer(client, uid, "F.to_amount = '5-10';")["sent"] == []

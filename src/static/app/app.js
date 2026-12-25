@@ -1149,9 +1149,10 @@ function formDirty() {
 
 async function openForm(kind, args) {
   // cur: the currency the amount is typed in, null for the account's own;
-  // fee, fee_category: a transfer's fee, shown once feeOn.
+  // fee, fee_category: a transfer's fee, shown once feeOn; to_amount: what
+  // arrived, in the receiving account's currency, once it's saved.
   const base = { type: '1', date: iso(new Date()), time: nowTime(), account: '', to_account: '', category: '',
-    amount: '', cur: null, note: '', description: '', parent: null, fresh: false, feeOn: false, fee: '',
+    amount: '', to_amount: '', cur: null, note: '', description: '', parent: null, fresh: false, feeOn: false, fee: '',
     fee_category: '' };
   loadNotes();
   if (kind === 'add') {
@@ -1185,10 +1186,13 @@ async function openForm(kind, args) {
         && META.currencies[t.entered_currency];
       const amount = other ? t.entered_amount.toFixed(currency(t.entered_currency).decimals)
         : t.amount === null ? '' : t.amount.toFixed(currency(t.currency).decimals);
-      Object.assign(F, { type: t.type, date: t.date, time: t.time, account: t.account || '', to_account: t.to_account || '',
-        category: t.category, amount, cur: other ? t.entered_currency : null, note: t.note, description: t.description,
+      // uid: a transfer opened from its receiving row is edited, copied and
+      // deleted as its sending one.
+      Object.assign(F, { uid: t.uid, sent: t.amount, received: t.to_amount, type: t.type, date: t.date, time: t.time,
+        account: t.account || '', to_account: t.to_account || '', category: t.category, amount, cur: other ? t.entered_currency : null, note: t.note, description: t.description,
         feeOn: t.fee !== null, fee: t.fee === null ? '' : String(t.fee), fee_category: t.fee_category, loading: false });
-      // A transfer's receiving leg edits as the transfer it belongs to.
+      if (t.to_amount !== null) F.to_amount = t.to_amount.toFixed(currency(receivedCurrency()).decimals);
+      // A receiving row whose sending one is missing: its amount is what arrived.
       if (t.type === '4') {
         Object.assign(F, { type: '3', account: t.to_account || '', to_account: t.account || '', mirror: true });
       }
@@ -1220,8 +1224,16 @@ function categoryLabel(uid, panel = 'category') {
   }
   return '';
 }
-const formCurrency = () => (accountBy(F.account) || {}).currency || META.main_currency;
+const accountCurrency = uid => (accountBy(uid) || {}).currency || META.main_currency;
+const feeCurrency = () => accountCurrency(F.account);
+const receivedCurrency = () => accountCurrency(F.to_account);
+const formCurrency = () => accountCurrency(F.mirror ? F.to_account : F.account);
 const entryCurrency = () => F.cur || formCurrency();
+const padCurrency = key => ({ fee: feeCurrency, to_amount: receivedCurrency }[key] || entryCurrency)();
+// Whether a saved transfer's two amounts are separate: across currencies, or
+// when they differ anyway.
+const showsReceived = () => F.type === '3' && F.received != null
+  && (receivedCurrency() !== formCurrency() || Math.abs(F.received - F.sent) > 1e-6);
 
 // The amount fields to send: in the account's currency, and as typed when
 // that was in another one.
@@ -1260,6 +1272,12 @@ function field(label, value, { panel, extra } = {}) {
       <span>${value}</span>${extra}</div></div>`;
 }
 
+// An amount as the form shows it: as typed while its pad is open.
+function padText(key) {
+  const cur = padCurrency(key);
+  return F.panel === key ? `${currency(cur).symbol} ${F[key]}` : F[key] === '' ? '' : money(evalAmount(F[key]), cur);
+}
+
 function renderForm() {
   const el = $('#form');
   const t = F.type;
@@ -1277,8 +1295,6 @@ function renderForm() {
   // Edits can switch income and expense, not to or from a transfer.
   const locked = x => F.mode === 'edit' && (F.orig.type === '3') !== (x === '3');
   const d = parseIso(F.date);
-  const amountText = F.panel === 'amount' ? `${currency(entryCurrency()).symbol} ${F.amount}`
-    : F.amount === '' ? '' : money(evalAmount(F.amount), entryCurrency());
   const accountName = uid => (accountBy(uid) || {}).name || '';
   el.innerHTML = h`${head}<div class="body">
     ${!adjustment && h`<div class="types">${['0', '1', '3'].map(x => h`<button type="button"
@@ -1292,11 +1308,11 @@ function renderForm() {
           field('To', accountName(F.to_account), { panel: 'to_account' })]
         : field('Account', accountName(F.account), { panel: 'account' })}
       ${!transfer && !adjustment && field('Category', categoryLabel(F.category), { panel: 'category' })}
-      ${field('Amount', amountText, { panel: 'amount', extra: transfer
+      ${field(showsReceived() ? 'Sent' : 'Amount', padText('amount'), { panel: 'amount', extra: transfer
         && h`<button type="button" class="feebtn ${F.feeOn ? 'on' : ''}" data-act="fee-toggle">Fees</button>` })}
+      ${showsReceived() && field('Received', padText('to_amount'), { panel: 'to_amount' })}
       ${transfer && F.feeOn && [
-        field('Fee', F.panel === 'fee' ? `${currency(formCurrency()).symbol} ${F.fee}`
-          : F.fee === '' ? '' : money(evalAmount(F.fee), formCurrency()), { panel: 'fee' }),
+        field('Fee', padText('fee'), { panel: 'fee' }),
         field('Fee type', categoryLabel(F.fee_category, 'fee_category'), { panel: 'fee_category' })]}
       <div class="field"><div class="lbl">Note</div><div class="val">
         <input class="plain" data-f="note" value="${F.note}" autocomplete="off" enterkeyhint="done"></div></div>
@@ -1340,7 +1356,7 @@ function formPanel() {
   }
   const keys = ['1', '2', '3', 'back', '4', '5', '6', '-', '7', '8', '9', '+', '', '0', '.', 'done'];
   const curs = Object.entries(META.currencies).sort((a, b) => (a[1].order ?? 1e9) - (b[1].order ?? 1e9));
-  return h`<div class="panel"><div class="head">${F.panel === 'fee' ? 'Fee' : 'Amount'}<span class="spacer"></span>${close}</div>
+  return h`<div class="panel"><div class="head">${PAD_TITLES[F.panel]}<span class="spacer"></span>${close}</div>
     ${curs.length > 1 && F.panel === 'amount' && h`<div class="chips">${curs.map(([uid, c]) => h`<button type="button"
       class="${uid === entryCurrency() ? 'on' : ''}" data-act="currency" data-uid="${uid}">${c.symbol}</button>`)}</div>`}
     <div class="pad">${keys.map(k => (k === '' ? h`<button type="button" class="blank" tabindex="-1"></button>`
@@ -1349,7 +1365,8 @@ function formPanel() {
           : h`<button type="button" data-act="key" data-key="${k}">${k}</button>`))}</div></div>`;
 }
 
-const PADS = { amount: 'amount', fee: 'fee' };
+const PADS = { amount: 'amount', to_amount: 'to_amount', fee: 'fee' };
+const PAD_TITLES = { amount: 'Amount', to_amount: 'Received', fee: 'Fee' };
 
 function setPanel(panel) {
   if (PADS[F.panel] && panel !== F.panel) finishAmount(F.panel);
@@ -1375,7 +1392,7 @@ function nextPanel(from) {
 function finishAmount(key = 'amount') {
   if (F[key] === '') return;
   const v = evalAmount(F[key]);
-  F[key] = Number.isFinite(v) ? v.toFixed(currency(key === 'fee' ? formCurrency() : entryCurrency()).decimals) : '';
+  F[key] = Number.isFinite(v) ? v.toFixed(currency(padCurrency(key)).decimals) : '';
 }
 
 function pressKey(k) {
@@ -1415,7 +1432,7 @@ function changes() {
   for (const k of ['type', 'date', 'time', 'note', 'description']) if (data[k] !== o[k]) out[k] = data[k];
   if (t !== '3' && data.account !== o.account) out.account = data.account;
   if (t === '3') {
-    // The edit goes to the row opened; a receiving leg's own account is To.
+    // A receiving row edited itself has To as its own account.
     const [from, to] = F.mirror ? ['to_account', 'account'] : ['account', 'to_account'];
     if (F.account !== o.account) out[from] = F.account;
     if (F.to_account !== o.to_account) out[to] = F.to_account;
@@ -1433,6 +1450,13 @@ function changes() {
     // Back to the account's own currency: what was entered goes with it.
     if (!F.cur && o.cur) Object.assign(out, { entered_amount: out.amount, entered_currency: formCurrency() });
   }
+  if (showsReceived()) {
+    const same = F.to_amount === o.to_amount;
+    // In one currency the server would give both rows a new amount.
+    if (!same || ('amount' in out && receivedCurrency() === formCurrency())) {
+      out.to_amount = same ? F.received : evalAmount(F.to_amount);
+    }
+  }
   return out;
 }
 
@@ -1448,11 +1472,12 @@ async function save(again) {
     : t === '3' && !F.to_account ? 'To'
       : (t === '0' || t === '1') && !F.category ? 'Category'
         : !(evalAmount(F.amount) > 0) ? 'Amount'
+          : showsReceived() && F.to_amount !== F.orig.to_amount && !(evalAmount(F.to_amount) > 0) ? 'Received'
           : badFee ? 'Fee' : fee && !F.fee_category ? 'Fee type' : null;
   if (missing) {
     toast(`Fill in ${missing}.`);
     setPanel({ From: 'account', Account: 'account', To: 'to_account', Category: 'category', Amount: 'amount',
-      Fee: 'fee', 'Fee type': 'fee_category' }[missing]);
+      Received: 'to_amount', Fee: 'fee', 'Fee type': 'fee_category' }[missing]);
     return;
   }
   if (t === '3' && F.account === F.to_account) {
@@ -1800,7 +1825,7 @@ document.addEventListener('input', e => {
 
 document.addEventListener('focusin', e => {
   if (F && F.panel && e.target.dataset && (e.target.dataset.f === 'note' || e.target.dataset.f === 'description')) {
-    if (F.panel === 'amount') finishAmount();
+    if (PADS[F.panel]) finishAmount(F.panel);
     F.panel = null;
     const f = e.target.dataset.f;
     renderForm();
