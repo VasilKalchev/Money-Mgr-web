@@ -13,6 +13,7 @@
   "csrf": csrf_token(), "locale": user_locale, "user": user, "admin": is_admin,
   "version": app_version, "sync_pending": sync_pending,
 } | tojson }}</script>
+<script src="/static/amounts.js?v={{ app_version }}" defer></script>
 <script src="/static/app/app.js?v={{ app_version }}" defer></script>
 </head>
 <body>

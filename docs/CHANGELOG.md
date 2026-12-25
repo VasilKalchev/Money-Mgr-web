@@ -41,6 +41,8 @@ Notable changes to Money Mgr web. The format follows
   point: with a decimal comma (German, Bulgarian, French, Swedish) 12,75
   was saved as 1275. It now reads amounts in the format it shows them in,
   the add form too, and refuses one that isn't clear.
+- Modify balance took 1,234.56 or 1.234,56 as 1.234 and saved the
+  difference to that. It reads the balance in the user's number format too.
 - Sync no longer deletes transactions, categories or accounts that are
   missing from the app's backup. The app never removes these rows (it
   marks them deleted), so a missing row is one the app never got, for

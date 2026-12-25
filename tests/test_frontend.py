@@ -22,9 +22,10 @@ def db_path():
     return dbstore.store_for("alice").db_path
 
 
-def run_page(page, test, elements=None):
+def run_page(page, test, elements=None, answers=None):
     """Run a page's scripts, then the body of an async JS function `test`
-    in their scope. Returns what it returns."""
+    in their scope. Returns what it returns. elements, answers: see
+    run_page.js."""
     scripts, elements = [], dict(elements or {})
     for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", page, re.S):
         attrs = dict(re.findall(r'(\w+)="([^"]*)"', attrs))
@@ -35,7 +36,8 @@ def run_page(page, test, elements=None):
         else:
             scripts.append(body)
     r = subprocess.run(["node", str(HERE / "run_page.js")], capture_output=True, text=True, timeout=30,
-                       input=json.dumps({"scripts": scripts, "elements": elements, "test": test}))
+                       input=json.dumps({"scripts": scripts, "elements": elements, "answers": answers or {},
+                                         "test": test}))
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 
@@ -119,13 +121,65 @@ def test_editor_add_form_reads_the_amount_the_same_way(client, typed, sent):
     dbstore.store_for("alice").save_config({"locale": "de-DE"})
     page = client.get("/editor/transactions").get_data(as_text=True)
     assert run_page(page, """
-        const sent = [];
-        window.fetch = async (url, init) => {
-          sent.push(JSON.parse(init.body).amount);
-          return { json: async () => ({ ok: true }) };
-        };
         await submitAddTx({ preventDefault() {} });
-        return sent;""", {
+        return sent.map(r => r.body.amount);""", {
         "#add-type": {"value": "1"}, "#add-account": {"value": "a1"}, "#add-sub": {"value": "c-food"},
         "#add-date": {"value": "2024-04-01"}, "#add-time": {"value": "10:00:00"}, "#add-amount": {"value": typed},
     }) == sent
+
+
+# -- the app ---------------------------------------------------------------------
+
+def run_app(client, test, locale="en-US", answers=()):
+    """run_page() on the app, whose GETs of these paths get the server's
+    real answers."""
+    dbstore.store_for("alice").save_config({"locale": locale})
+    known = {"/api/app/days": {"ok": True, "days": []}}
+    for url in ("/api/app/meta", "/api/db-status", "/api/app/suggestions", *answers):
+        known[url.split("?")[0]] = {"ok": True, **client.get(url).get_json()}
+    return run_page(client.get("/").get_data(as_text=True), test, answers=known)
+
+
+def write(client, request):
+    """Send the server what a page sent (an item of `sent`)."""
+    r = client.open(request["url"], method=request["method"], json=request["body"], headers=client.csrf)
+    assert r.status_code == 200, r.get_data(as_text=True)
+    return r.get_json()
+
+
+def balance(client, uid):
+    return client.get(f"/api/app/accounts/{uid}?from=1970-01-01&to=2999-12-31&sums=1").get_json()["closing"]
+
+
+def modify_balance(client, locale, typed):
+    """What the app sends when `typed` is saved as Bank's balance, and the
+    number the dialog starts with."""
+    d = run_app(client, f"""
+        page = {{ kind: 'manage', uid: 'a2' }};
+        let offered;
+        dialog = async (title, [field]) => {{ offered = field.value; return {{ balance: {json.dumps(typed)} }}; }};
+        await modifyBalance();
+        return {{ sent, offered, toast: $('#toast').textContent }};""", locale,
+        ["/api/app/accounts/a2?from=1970-01-01&to=2999-12-31&sums=1"])
+    return d
+
+
+@pytest.mark.parametrize("locale, typed, value", [
+    ("en-US", "1,234.56", 1234.56), ("de-DE", "1.234,56", 1234.56), ("de-DE", "12,5", 12.5), ("bg-BG", "-3,20", -3.2),
+])
+def test_modify_balance_sets_the_balance_typed(client, locale, typed, value):
+    [request] = modify_balance(client, locale, typed)["sent"]
+    write(client, request)
+    assert balance(client, "a2") == value
+
+
+@pytest.mark.parametrize("locale, typed", [("en-US", "1.234,56"), ("de-DE", "1,234.56"), ("en-US", "12abc"), ("en-US", "")])
+def test_modify_balance_refuses_an_unclear_number(client, locale, typed):
+    d = modify_balance(client, locale, typed)
+    assert d["sent"] == [] and "Can't read" in d["toast"]
+
+
+def test_modify_balance_starts_with_the_balance_in_the_same_format(client):
+    offered = modify_balance(client, "de-DE", "1")["offered"]
+    assert offered == "993,00"
+    assert modify_balance(client, "de-DE", offered)["sent"] == []

@@ -140,7 +140,6 @@ function dialog(title, fields, ok = 'Save', note = '') {
     form.querySelector('input, select').focus();
   });
 }
-const parseNumber = text => parseFloat(String(text).replace(/\s/g, '').replace(',', '.'));
 
 async function api(path, { method = 'GET', body } = {}) {
   const init = { method, headers: { Accept: 'application/json' }, credentials: 'same-origin' };
@@ -845,21 +844,23 @@ async function saveBookmark() {
 }
 
 async function modifyBalance() {
+  const { uid } = page;
   let d;
   try {
-    d = await api(`/api/app/accounts/${encodeURIComponent(page.uid)}?${query({ from: '1970-01-01', to: '2999-12-31', sums: 1 })}`);
+    d = await api(`/api/app/accounts/${encodeURIComponent(uid)}?${query({ from: '1970-01-01', to: '2999-12-31', sums: 1 })}`);
   } catch (e) {
     toast(e.message);
     return;
   }
   const cur = d.currency;
   const decimals = currency(cur).decimals;
-  const v = await dialog('Modify balance', [{ name: 'balance', label: 'Balance', type: 'number', value: d.closing.toFixed(decimals) }],
+  const v = await dialog('Modify balance', [{ name: 'balance', label: 'Balance', type: 'number',
+    value: formatAmount(d.closing, LOCALE, decimals, { useGrouping: false }) }],
     'Save', `${d.name} is at ${money(d.closing, cur)}. The difference is saved as a balance adjustment.`);
   if (!v) return;
-  const target = parseNumber(v.balance);
-  if (!Number.isFinite(target)) {
-    toast('That is not a number.');
+  const target = parseAmount(v.balance, LOCALE, decimals);
+  if (target === null) {
+    toast(amountHint(v.balance, LOCALE, decimals));
     return;
   }
   const diff = Number((target - d.closing).toFixed(decimals));
@@ -869,14 +870,14 @@ async function modifyBalance() {
   }
   try {
     await api('/api/app/transactions', { method: 'POST', body: {
-      type: diff > 0 ? '7' : '8', account: page.uid, amount: Math.abs(diff), date: iso(new Date()), time: nowTime() } });
+      type: diff > 0 ? '7' : '8', account: uid, amount: Math.abs(diff), date: iso(new Date()), time: nowTime() } });
   } catch (e) {
     toast(e.message);
     return;
   }
   cache.clear();
-  toast('Balance adjusted.');
-  renderAccountPage();
+  toast(`The balance is now ${money(d.closing + diff, cur)}.`);
+  if (page && page.kind === 'account') renderAccountPage();
 }
 
 // Search: the note and description, with filters, as in the app.
