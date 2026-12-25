@@ -29,6 +29,38 @@ through Google setup (`/setup/gdrive`). Both paths end in
 `Store.install_db()`, which validates, backs up whatever it replaces,
 swaps the file in atomically and makes it the sync base.
 
+`install_db()` and `install_merged()` share `Store._install()`:
+
+1. Check the new file (`check_db_file()`: version, `quick_check`, MM's
+   tables), back up the old one, copy the next base to
+   `sync/next-base.mmbak`. A failure up to here changes nothing.
+2. Write `sync/install.json`, which settles it: the install will happen.
+3. `_finish_install()`: swap the db in, stamp the changed rows, move the
+   base, forget `pushed/`, save the provenance, drop the pending sync,
+   delete `install.json`. Every step can be repeated. The base moves after
+   the db: the other way round, a crash in between would make the app's
+   changes look like ones undone here, and the next sync would push that.
+
+After a crash `Store._recover()` rolls back an edit that was cut off
+(SQLite's leftover journal, which read-only connections can't handle) and
+runs step 3 again if `install.json` is there. It runs before the first
+request that needs the db and before every write.
+
+## Locks
+
+- `Store.exclusive()`: one writer per user. `app.write_db()`, backups and
+  everything that replaces the working db hold it. A merge holds it from
+  reading the working db until the result is in place, so an edit made
+  meanwhile waits and then lands in the merged db. Never wait for the
+  network while holding it.
+- `dbsync.syncing()`: one sync (or upload) per user at a time, Drive I/O
+  included. A second one is refused with a message. Take it before
+  `exclusive()`, never inside.
+
+Both are locks within the process, which is why the image runs one
+gunicorn worker. An edit made while the result uploads to Drive goes
+through and stays "unsynced" for the next sync.
+
 ## Sync
 
 Sync is a three-way merge (`merge.py`) of the app's snapshot into the
@@ -59,6 +91,9 @@ file alongside. A snapshot that changes nothing is applied right away.
   app's snapshot is one the app never got (it restored an older file
   than the last push), so it's kept and listed as "not in the app"
   (`missing`), not deleted.
+- A snapshot that can't be read is refused before it's parked. If the
+  parked one turns out unreadable, the sync is cancelled, and with an
+  unreadable base the merge is two-way.
 - Installs from before sync have no base: `_ensure_base()` uses the
   unedited working db or re-downloads the installed Drive file; failing
   both, the merge is two-way (every differing row is a conflict).
@@ -68,7 +103,7 @@ file alongside. A snapshot that changes nothing is applied right away.
   conflict covers the whole group.
 - MMW's change times: a synced row keeps the app's `UTIME`, which can be
   from before the sync, so `changes.sqlite` (beside the user's `db/`)
-  records when MMW saw each transaction change. `Store._swap_in()` stamps
+  records when MMW saw each transaction change. An install stamps
   every row that differs between the working db and the one replacing it
   (sync, replace, upload), and `app.write_db()` stamps the rows an edit
   writes. The API's `updated_ms`/`updated_since` read it, falling back to

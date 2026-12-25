@@ -19,18 +19,24 @@ sync/ folder until reviewed on /sync, which lists what each side changed
 and any conflicts, likely duplicates or problems to settle first. Every
 replacement backs up the working db first (with the incoming snapshot next
 to it).
+
+One sync runs at a time (syncing()). Whatever reads the working db to
+replace it also holds Store.exclusive(), as every edit does, so an edit
+lands either before the merge reads the db or after the result is in place.
+Drive is only waited for outside that lock.
 """
 import hashlib
 import os
 import re
 import sqlite3
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 
 import dbstore
 import gdrive
 import merge
-from dbstore import UnsupportedDatabase, check_db_supported
+from dbstore import check_db_file
 
 
 class SyncError(Exception):
@@ -40,13 +46,27 @@ class SyncError(Exception):
 class Result:
     """What a sync step did. status: installed, up_to_date, merged, pushed,
     local_only, push_skipped, push_failed, nothing_new, review, stale.
-    level is the flash category; an empty message isn't flashed."""
+    level is the flash category; an empty message isn't flashed. push_to is
+    the Drive file the result still has to be uploaded over (see _hand_back)."""
 
-    def __init__(self, status, message, level="ok"):
-        self.status, self.message, self.level = status, message, level
+    def __init__(self, status, message, level="ok", push_to=None):
+        self.status, self.message, self.level, self.push_to = status, message, level, push_to
 
     def __repr__(self):
         return f"Result({self.status!r}, {self.message!r})"
+
+
+@contextmanager
+def syncing(store):
+    """Hold the user's one sync slot, from the first look at Drive to the
+    upload. A second sync (a double click, another tab) is refused rather
+    than left waiting. Edits aren't held up by it."""
+    if not store.sync_lock.acquire(blocking=False):
+        raise SyncError("Another sync is still running. Try again when it's done.")
+    try:
+        yield
+    finally:
+        store.sync_lock.release()
 
 
 def _remote_info(file):
@@ -62,7 +82,7 @@ def _download(store, file):
         if file.get("md5Checksum") and dbstore.file_md5(staged) != file["md5Checksum"]:
             raise gdrive.GDriveError("Download was corrupted (checksum mismatch); try again.")
     except Exception:
-        os.remove(staged)
+        store.discard(staged)
         raise
     return staged
 
@@ -72,11 +92,12 @@ def _ensure_base(store, drive=False):
     working db if it hasn't been edited since it was installed, else the
     Drive file it came from if that's unchanged. Without either the merge is
     two-way."""
-    if store.base_candidates() or not store.db_exists():
-        return
-    if not store.local_modified():
-        store.set_base(store.db_path)
-        return
+    with store.exclusive():
+        if store.base_candidates() or not store.db_exists():
+            return
+        if not store.local_modified():
+            store.set_base(store.db_path)
+            return
     info = store.db_info()
     if drive and info.get("remote_id") and info.get("installed_md5"):
         try:
@@ -96,11 +117,27 @@ def _known_md5s(store):
 
 
 def plan(store):
-    """The merge plan for the pending sync."""
+    """The merge plan for the pending sync. A snapshot that can't be read
+    cancels the sync, since its review page couldn't be shown either."""
     local = merge.Snapshot(store.db_path)
-    remote = merge.Snapshot(store.incoming_path)
-    # A generator, so only the best candidate so far stays in memory.
-    return merge.build_plan((merge.Snapshot(p) for p in store.base_candidates()), local, remote)
+    try:
+        remote = merge.Snapshot(store.incoming_path)
+    except (sqlite3.Error, UnicodeError) as e:
+        store.clear_pending()
+        raise SyncError(f"The file to merge can't be read ({e}). The sync was cancelled and nothing was changed.") from e
+    return merge.build_plan(_bases(store), local, remote)
+
+
+def _bases(store):
+    """The base candidates, one at a time, so only the best one so far stays
+    in memory. Up to the first that can't be read: without the safest one, a
+    later one could be wrongly picked, and without any the merge is two-way
+    and asks about every difference."""
+    for path in store.base_candidates():
+        try:
+            yield merge.Snapshot(path)
+        except (sqlite3.Error, UnicodeError):
+            return
 
 
 def fingerprint(store):
@@ -119,67 +156,67 @@ def fingerprint(store):
 def sync_gdrive(store, replace=False):
     """Sync with the newest snapshot on Drive. replace=True (or no working
     db yet) installs it as-is instead, discarding local changes."""
-    folder = gdrive.folder_name(store)
-    snapshots = gdrive.list_snapshots(store, gdrive.find_folder(store, folder))
-    if not snapshots:
-        raise gdrive.GDriveError(f"No MM*.mmbak snapshots in the \"{folder}\" folder.")
-    latest = snapshots[0]
-    if replace or not store.db_exists():
-        store.install_db(_download(store, latest), "gdrive", latest["name"], **_remote_info(latest))
-        return Result("installed", f"Installed {latest['name']} from Google Drive.")
-    _ensure_base(store, drive=True)
-    if latest.get("md5Checksum") in _known_md5s(store):
-        # Nothing new from the app. In step if Drive still has what the last
-        # sync left there (or this exact file) and nothing changed here since.
-        same = latest["md5Checksum"] in (store.db_info().get("remote_md5"), dbstore.file_md5(store.db_path))
-        if same and not store.unsynced():
-            store.update_db_info(synced_at=_now())
-            return Result("up_to_date", f"Already up to date with {latest['name']}.")
-        return push(store, latest, lead="Nothing new on Drive. ")
-    staged = _download(store, latest)
-    try:
-        check_db_supported(staged)
-    except UnsupportedDatabase:
-        os.remove(staged)
-        raise
-    store.save_pending(staged, {"source": "gdrive", "name": latest["name"], "remote": latest})
-    return _start_merge(store)
+    with syncing(store):
+        folder = gdrive.folder_name(store)
+        snapshots = gdrive.list_snapshots(store, gdrive.find_folder(store, folder))
+        if not snapshots:
+            raise gdrive.GDriveError(f"No MM*.mmbak snapshots in the \"{folder}\" folder.")
+        latest = snapshots[0]
+        if replace or not store.db_exists():
+            store.install_db(_download(store, latest), "gdrive", latest["name"], **_remote_info(latest))
+            return Result("installed", f"Installed {latest['name']} from Google Drive.")
+        _ensure_base(store, drive=True)
+        if latest.get("md5Checksum") in _known_md5s(store):
+            # Nothing new from the app. In step if Drive still has what the last
+            # sync left there (or this exact file) and nothing changed here since.
+            same = latest["md5Checksum"] in (store.db_info().get("remote_md5"), dbstore.file_md5(store.db_path))
+            if same and not store.unsynced():
+                store.update_db_info(synced_at=_now())
+                return Result("up_to_date", f"Already up to date with {latest['name']}.")
+            return push(store, latest, lead="Nothing new on Drive. ")
+        result = _start_merge(store, _download(store, latest),
+                              {"source": "gdrive", "name": latest["name"], "remote": latest})
+        return _hand_back(store, result)
 
 
 def sync_file(store, staged, name):
     """Sync with an uploaded snapshot (consumed). With no working db yet it's
     simply installed."""
     name = os.path.basename(name)
-    if not store.db_exists():
-        store.install_db(staged, "manual", name)
-        return Result("installed", f"Installed {name}.")
     try:
-        check_db_supported(staged)
-    except UnsupportedDatabase:
-        os.remove(staged)
-        raise
-    _ensure_base(store)
-    if dbstore.file_md5(staged) in _known_md5s(store):
-        os.remove(staged)
-        if store.unsynced():
-            return Result("nothing_new", f"{name} has nothing new since the last sync. The changes made here "
-                                         "aren't in the app yet: download the database and restore it in Money Manager.", "warn")
-        return Result("up_to_date", f"Already up to date with {name}.")
-    store.save_pending(staged, {"source": "manual", "name": name})
-    return _start_merge(store)
+        with syncing(store), store.exclusive():
+            if not store.db_exists():
+                store.install_db(staged, "manual", name)
+                return Result("installed", f"Installed {name}.")
+            check_db_file(staged)
+            _ensure_base(store)
+            if dbstore.file_md5(staged) in _known_md5s(store):
+                if store.unsynced():
+                    return Result("nothing_new", f"{name} has nothing new since the last sync. The changes made here "
+                                                 "aren't in the app yet: download the database and restore it in Money Manager.", "warn")
+                return Result("up_to_date", f"Already up to date with {name}.")
+            return _start_merge(store, staged, {"source": "manual", "name": name})
+    finally:
+        store.discard(staged)
 
 
-def _start_merge(store):
-    """Show the merge for review, or apply it right away when the app
-    changed nothing (only the base moves on, and Drive gets local changes)."""
-    pending = store.load_pending()
-    p = plan(store)
-    needs_review = p.needs_review() or bool(p.problems(p.resolve({})))
-    if needs_review:
-        return Result("review", f"{pending['name']} needs your review before it's merged.", "warn")
-    if _changed(p, "remote"):
-        return Result("review", "")  # the review page lists the changes
-    return _finish(store, pending, p, p.resolve({}))
+def _start_merge(store, staged, info):
+    """Park the staged snapshot (consumed) as the pending sync and show its
+    merge for review, or apply it right away when the app changed nothing
+    (only the base moves on, and Drive gets local changes)."""
+    try:
+        with store.exclusive():
+            check_db_file(staged)
+            store.save_pending(staged, info)
+            p = plan(store)
+            needs_review = p.needs_review() or bool(p.problems(p.resolve({})))
+            if needs_review:
+                return Result("review", f"{info['name']} needs your review before it's merged.", "warn")
+            if _changed(p, "remote"):
+                return Result("review", "")  # the review page lists the changes
+            return _finish(store, info, p, p.resolve({}))
+    finally:
+        store.discard(staged)
 
 
 def _changed(p, side):
@@ -192,6 +229,13 @@ def _changed(p, side):
 
 def apply(store, decisions, fp):
     """Apply the pending merge with the user's decisions ({item id: choice})."""
+    with syncing(store):
+        with store.exclusive():
+            result = _apply(store, decisions, fp)
+        return _hand_back(store, result)
+
+
+def _apply(store, decisions, fp):
     pending = store.load_pending()
     if not pending:
         return Result("none", "There's no sync waiting for review.", "warn")
@@ -210,6 +254,8 @@ def apply(store, decisions, fp):
 
 
 def _finish(store, pending, p, res):
+    """Install the merge. The caller holds exclusive() from before the plan
+    read the working db, and passes the result to _hand_back() after."""
     name, source, remote = pending["name"], pending["source"], pending.get("remote")
     summary = summarize(p, "remote") or "no changes"
     if p.matches_remote(res):
@@ -218,27 +264,32 @@ def _finish(store, pending, p, res):
         return Result("installed", f"Updated to {name} ({summary} from the app).")
     merged = store.staging_path()
     try:
-        p.write(res, merged)
-        check = sqlite3.connect(merged)
         try:
-            ok = check.execute("PRAGMA integrity_check").fetchone()[0]
-        finally:
-            check.close()
+            p.write(res, merged)
+            check = sqlite3.connect(merged)
+            try:
+                ok = check.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                check.close()
+        except sqlite3.Error as e:
+            raise SyncError(f"Couldn't build the merged database ({e}). Nothing was changed.") from e
         if ok != "ok":
             raise SyncError(f"The merged database failed its integrity check ({ok}). Nothing was changed.")
-    except sqlite3.Error as e:
-        os.remove(merged)
-        raise SyncError(f"Couldn't build the merged database ({e}). Nothing was changed.") from e
-    except SyncError:
-        os.remove(merged)
-        raise
-    store.install_merged(merged, store.incoming_path, source, name, **_remote_info(remote))
-    store.clear_pending()
+        store.install_merged(merged, store.incoming_path, source, name, **_remote_info(remote))
+    finally:
+        store.discard(merged)
     msg = f"Merged {name}: {summary} from the app; the changes made here were kept."
     if source == "gdrive":
-        pushed = push(store, remote)
-        return Result("merged", f"{msg} {pushed.message}", "ok" if pushed.status == "pushed" else "warn")
+        return Result("merged", msg, push_to=remote)
     return Result("merged", f"{msg} Download the database and restore it in Money Manager to get those changes into the app.")
+
+
+def _hand_back(store, result):
+    """Upload a Drive sync's merge, now that the edits it held up can go on."""
+    if not result.push_to:
+        return result
+    pushed = push(store, result.push_to)
+    return Result("merged", f"{result.message} {pushed.message}", "ok" if pushed.status == "pushed" else "warn")
 
 
 def push(store, target, lead=""):
@@ -255,10 +306,13 @@ def push(store, target, lead=""):
         if (newest.get("id"), newest.get("md5Checksum")) != (target["id"], target.get("md5Checksum")):
             return Result("push_skipped", lead + "A newer backup appeared on Drive, so nothing was uploaded. "
                                                  "Sync again to merge it.", "warn")
-        current_md5 = dbstore.file_md5(store.db_path)
         copy = store.staging_path()
         try:
-            dbstore.copy_db(store.db_path, copy)
+            with store.exclusive():
+                # An edit during the upload makes the db differ from this, so
+                # it still counts as not on Drive.
+                current_md5 = dbstore.file_md5(store.db_path)
+                dbstore.copy_db(store.db_path, copy)
             md5 = dbstore.file_md5(copy)
             meta = gdrive.upload(store, target, copy)
             if meta.get("md5Checksum") and meta["md5Checksum"] != md5:
@@ -275,17 +329,20 @@ def push(store, target, lead=""):
 
 
 def cancel(store):
-    store.clear_pending()
+    with syncing(store), store.exclusive():
+        store.clear_pending()
+    return Result("cancelled", "Sync cancelled. Nothing was changed.")
 
 
 def replace_with_incoming(store):
     """Install the pending snapshot as-is, discarding local changes (they're
     backed up first)."""
-    pending = store.load_pending()
-    if not pending:
-        return Result("none", "There's no sync waiting for review.", "warn")
-    store.install_db(store.incoming_path, pending["source"], pending["name"], **_remote_info(pending.get("remote")))
-    return Result("installed", f"Replaced the database with {pending['name']}. The previous one was backed up.")
+    with syncing(store), store.exclusive():
+        pending = store.load_pending()
+        if not pending:
+            return Result("none", "There's no sync waiting for review.", "warn")
+        store.install_db(store.incoming_path, pending["source"], pending["name"], **_remote_info(pending.get("remote")))
+        return Result("installed", f"Replaced the database with {pending['name']}. The previous one was backed up.")
 
 
 # ---------------------------------------------------------------------------
@@ -307,13 +364,14 @@ def download_name(store):
 def download_copy(store):
     """A consistent copy of the working db to download (the caller deletes
     it), remembered as a state handed back to the app."""
-    current_md5 = dbstore.file_md5(store.db_path)
-    path = store.staging_path()
-    dbstore.copy_db(store.db_path, path)
-    store.add_pushed(path)
-    if store.load_config().get("db_source") != "gdrive":
-        store.update_db_info(installed_md5=current_md5, unsynced=False)
-    return path
+    with store.exclusive():
+        current_md5 = dbstore.file_md5(store.db_path)
+        path = store.staging_path()
+        dbstore.copy_db(store.db_path, path)
+        store.add_pushed(path)
+        if store.load_config().get("db_source") != "gdrive":
+            store.update_db_info(installed_md5=current_md5, unsynced=False)
+        return path
 
 
 def _now():
@@ -512,6 +570,11 @@ PROBLEM_WHAT = {"account": "account", "to_account": "destination account", "cate
 
 def review(store, decisions=None):
     """Everything the review page shows for the pending sync, or None."""
+    with store.exclusive():  # the fingerprint has to match what's shown
+        return _review(store, decisions)
+
+
+def _review(store, decisions):
     pending = store.load_pending()
     if not pending:
         return None

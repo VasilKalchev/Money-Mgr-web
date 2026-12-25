@@ -55,6 +55,20 @@ Notable changes to Money Mgr web. The format follows
   marks them deleted), so a missing row is one the app never got, for
   example when the last synced file wasn't restored on the phone. The
   review lists them as "not in the app", and they are kept and sent back.
+- An edit made while a sync or an uploaded file was replacing the database
+  was lost without an error. It now waits for the replacement and is
+  applied to the new database.
+- A crash or power cut in the middle of an edit made every page report the
+  database as unsupported. The unfinished edit is now undone at the next
+  start.
+- A crash in the middle of a sync could make the next sync undo the
+  changes from the phone. An interrupted sync is now finished at the next
+  start, or hasn't changed anything.
+- A damaged file, or one that isn't from Money Manager, is refused before
+  anything is changed. It used to spoil the state the next sync starts
+  from, or leave a pending sync whose review page only showed an error.
+- Two syncs started at once could overwrite each other's result. The second
+  is now refused until the first is done.
 
 ## [1.3.0] - 2026-10-04
 

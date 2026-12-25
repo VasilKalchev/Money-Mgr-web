@@ -4,12 +4,14 @@ import io
 import os
 import re
 import shutil
+import threading
 
 import pytest
 
 import dbstore
 import dbsync
 import gdrive
+import merge
 from fakedrive import FakeDrive
 from mmbak import add_tx, execute, query
 
@@ -582,3 +584,145 @@ def test_drive_setup_can_ask_for_read_only(client, store):
     r = client.post("/setup/gdrive", data={"csrf_token": "t", "client_id": "cid", "client_secret": "s",
                                            "folder_name": "", "write": "1"})
     assert "auth%2Fdrive&" in r.location and gdrive.wants_write(store)
+
+
+# -- edits and other syncs meanwhile ----------------------------------------------
+
+class EditMeanwhile:
+    """An edit from another device: started from inside a sync, which goes
+    on once the edit is through or has shown that it's waiting."""
+
+    def __init__(self, client):
+        self.status = None
+        self.waited = None
+        self._client = client.application.test_client()
+        with client.session_transaction() as mine, self._client.session_transaction() as s:
+            s.update(mine)
+        self._thread = threading.Thread(target=self._edit)
+
+    def _edit(self):
+        self.status = self._client.patch("/api/transactions/t1", json={"field": "ZCONTENT", "value": "meanwhile"},
+                                         headers={"X-CSRF-Token": "t"}).status_code
+
+    def start(self):
+        self._thread.start()
+        self._thread.join(0.5)
+        self.waited = self._thread.is_alive()
+
+    def finish(self):
+        self._thread.join(10)
+        assert self.status == 200
+
+
+def during(monkeypatch, owner, name, edit):
+    """Start the edit right after the first call of owner.name()."""
+    real = getattr(owner, name)
+
+    def call(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if edit.waited is None:
+            edit.start()
+        return result
+
+    monkeypatch.setattr(owner, name, call)
+
+
+@pytest.mark.parametrize("owner, name", [(merge.Plan, "write"), (dbstore.Store, "backup"),
+                                         (dbstore, "_changed_transactions")])
+def test_an_edit_during_a_merge_is_kept(client, store, export, monkeypatch, owner, name):
+    patch(client, "t2", "ZCONTENT", "edited here")
+    app = export()
+    add_tx(app, "app1")
+    upload(client, app)
+    _, fp, _ = review_form(client)
+    edit = EditMeanwhile(client)
+    during(monkeypatch, owner, name, edit)
+    apply(client, fp)
+    edit.finish()
+    assert edit.waited and "Merged" in flashes(client)
+    assert local(store, "t1")["ZCONTENT"] == "meanwhile"
+    assert local(store, "t2")["ZCONTENT"] == "edited here" and local(store, "app1") is not None
+
+
+def test_an_edit_during_a_replacement_lands_in_the_new_file(client, store, export, monkeypatch):
+    app = export()
+    add_tx(app, "app1")
+    edit = EditMeanwhile(client)
+    during(monkeypatch, dbstore.Store, "backup", edit)
+    with open(app, "rb") as f:
+        client.post("/db/upload", data={"db_file": (io.BytesIO(f.read()), "b.mmbak"), "csrf_token": "t"},
+                    content_type="multipart/form-data")
+    edit.finish()
+    assert edit.waited
+    assert local(store, "t1")["ZCONTENT"] == "meanwhile" and local(store, "app1") is not None
+
+
+def test_an_edit_during_an_upload_to_drive_goes_through_and_stays_unsynced(client, store, drive, monkeypatch):
+    patch(client, "t2", "ZCONTENT", "edited here")
+    edit = EditMeanwhile(client)
+    during(monkeypatch, gdrive, "upload", edit)
+    sync(client)
+    edit.finish()
+    assert not edit.waited and "Uploaded" in flashes(client)
+    assert local(store, "t1")["ZCONTENT"] == "meanwhile" and store.unsynced()
+    sync(client)
+    assert not store.unsynced() and len(drive.uploads) == 2
+
+
+def test_a_second_sync_is_refused_while_one_runs(client, store, export):
+    app = export()
+    add_tx(app, "app1")
+    before = dbstore.file_md5(store.db_path)
+    with dbsync.syncing(store):
+        upload(client, app)
+        assert "Another sync is still running" in flashes(client)
+        client.post("/sync/cancel", data={"csrf_token": "t"})
+        assert "Another sync is still running" in flashes(client)
+        with open(app, "rb") as f:
+            client.post("/db/upload", data={"db_file": (io.BytesIO(f.read()), "b.mmbak"), "csrf_token": "t"},
+                        content_type="multipart/form-data")
+        assert "Another sync is still running" in flashes(client)
+    assert dbstore.file_md5(store.db_path) == before and store.load_pending() is None
+    assert [f for f in os.listdir(store.db_dir) if f.endswith(".part")] == []
+    upload(client, app)
+    accept(client)
+    assert local(store, "app1") is not None
+
+
+# -- snapshots that can't be read -------------------------------------------------
+
+def damage(path):
+    with open(path, "r+b") as f:
+        f.seek(4096)
+        f.write(b"\xff" * 8192)
+
+
+def test_a_damaged_export_is_refused(client, store, export):
+    app = export()
+    damage(app)
+    before = dbstore.file_md5(store.db_path), dbstore.file_md5(store.base_path)
+    assert upload(client, app).location.endswith("/settings")
+    assert "Sync failed: The file is damaged" in flashes(client)
+    assert store.load_pending() is None
+    assert (dbstore.file_md5(store.db_path), dbstore.file_md5(store.base_path)) == before
+
+
+def test_a_pending_sync_that_cant_be_read_is_cancelled(client, store, export):
+    app = export()
+    add_tx(app, "app1")
+    upload(client, app)
+    damage(store.incoming_path)
+    r = client.get("/sync")
+    assert r.status_code == 302 and r.location.endswith("/settings")
+    assert "The sync was cancelled" in flashes(client)
+    assert store.load_pending() is None and not os.path.exists(store.pending_path)
+
+
+def test_a_damaged_base_makes_the_merge_ask_about_everything(client, store, export):
+    patch(client, "t1", "ZCONTENT", "edited here")
+    store.add_pushed(store.db_path)
+    damage(store.base_path)
+    app = export()
+    add_tx(app, "app1")
+    assert upload(client, app).location.endswith("/sync")
+    assert dbsync.review(store)["two_way"]

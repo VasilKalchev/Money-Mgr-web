@@ -10,7 +10,7 @@ rows for a page or an API answer is the caller's job.
 Each function takes a connection from the caller (app.read_db(), or the
 write connection when a read has to see an edit in progress) with MMW's
 change log attached as "mmw" (app.get_db() does that, see
-dbstore.Store.stamp_changes), and returns sqlite3.Row rows, or plain lists
+dbstore.Store._stamp_changes), and returns sqlite3.Row rows, or plain lists
 and dicts. Like edits.py, this module doesn't import Flask.
 """
 from dbstore import CHANGES_TABLE

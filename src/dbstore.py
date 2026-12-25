@@ -16,9 +16,10 @@ Everything lives under DATA_DIR (the docker volume, /config in the image):
                                  sync merge replaced it)
     users/<name>/sync/           sync state (see dbsync.py): base.mmbak, the
                                  last snapshot taken from the app; pushed/,
-                                 states handed back to it since; and
+                                 states handed back to it since;
                                  incoming.mmbak + pending.json while a merge
-                                 waits for review
+                                 waits for review; and install.json +
+                                 next-base.mmbak while an install runs
 
 Installs from before multi-user support kept config.json, db/ and backups/
 directly in DATA_DIR; adopt_legacy_data() moves them to the first user.
@@ -33,6 +34,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,18 +54,48 @@ BACKUP_DEFAULTS = {
 # else is refused rather than risk wrong joins or malformed writes - add a
 # version here only after checking its schema against the notes.
 SUPPORTED_USER_VERSIONS = {19}
+# Tables MMW's queries need; every version 19 file has them.
+REQUIRED_TABLES = {"INOUTCOME", "ASSETS", "ASSETGROUP", "ZCATEGORY", "CURRENCY", "ZETC", "FAVTRANSACTION", "BUDGET",
+                   "BUDGET_AMOUNT"}
 
 # States handed back to the app (uploaded to Drive or downloaded) kept as
 # candidate bases for the next sync; see Store.base_candidates().
 PUSHED_KEEP = 3
 INCOMING_NAME = "incoming.mmbak"
-# MMW's own change time per transaction (see Store.stamp_changes), in
+# MMW's own change time per transaction (see Store._stamp_changes), in
 # changes.sqlite beside the working db. The name is unique so that the
 # connections it's attached to (as "mmw") can name it unqualified, as
 # triggers must.
 CHANGES_TABLE = "mmw_changes"
 
 _app_lock = threading.RLock()
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+
+def _fsync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace(src, dest):
+    """Rename src over dest, with src's content on disk first and the rename
+    after, so a power cut leaves either the old file or the whole new one."""
+    _fsync(src)
+    os.replace(src, dest)
+    _fsync(os.path.dirname(dest))
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +117,7 @@ def _save_json(path, data):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
     with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=1)
-    os.replace(tmp, path)  # mkstemp already created it 0600
+    _replace(tmp, path)  # mkstemp already created it 0600
 
 
 def load_app_config():
@@ -153,6 +185,28 @@ def check_db_supported(path):
         )
 
 
+def check_db_file(path):
+    """check_db_supported(), plus what's too slow for every request: raise
+    UnsupportedDatabase if the file is damaged or lacks MM's tables. For
+    every file about to be installed or merged, before anything is replaced."""
+    check_db_supported(path)
+    tables = set()
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            found = con.execute("PRAGMA quick_check(1)").fetchone()[0]
+            tables.update(r[0].upper() for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        found = str(e)
+    if found != "ok":
+        raise UnsupportedDatabase(f"The file is damaged ({' '.join(found.split())}).")
+    missing = REQUIRED_TABLES - tables
+    if missing:
+        raise UnsupportedDatabase(f"This isn't a Money Manager database (missing {', '.join(sorted(missing))}).")
+
+
 def file_md5(path):
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -181,7 +235,7 @@ def _copy_atomic(src, dest):
     os.close(fd)
     try:
         shutil.copyfile(src, tmp)
-        os.replace(tmp, dest)
+        _replace(tmp, dest)
     except BaseException:
         os.remove(tmp)
         raise
@@ -203,7 +257,8 @@ class Store:
     """One user's settings, working database and backups, all under `root`.
 
     Get instances from store_for(), not the constructor: the instance also
-    carries the per-process "already backed up since startup" flag."""
+    carries the lock every writer shares (see exclusive()) and the
+    per-process "already backed up since startup" flag."""
 
     def __init__(self, root):
         self.root = root
@@ -216,9 +271,53 @@ class Store:
         self.pushed_dir = os.path.join(self.sync_dir, "pushed")
         self.incoming_path = os.path.join(self.sync_dir, INCOMING_NAME)
         self.pending_path = os.path.join(self.sync_dir, "pending.json")
+        self.next_base_path = os.path.join(self.sync_dir, "next-base.mmbak")
+        self.install_path = os.path.join(self.sync_dir, "install.json")
         self.changes_path = os.path.join(root, "changes.sqlite")
+        self.sync_lock = threading.Lock()  # one sync at a time, see dbsync.syncing()
         self._lock = threading.RLock()
+        self._recovered = False
         self._backed_up = False
+
+    # -- one writer at a time --------------------------------------------------
+
+    @contextmanager
+    def exclusive(self):
+        """Hold the user's lock: everything that writes the working db, or
+        replaces it with something built from it, does so inside this, so no
+        edit can land between the reading and the replacing. First finishes
+        what a crash interrupted. The lock is in-process, so MMW runs as one
+        process (gunicorn --workers 1). Don't wait for the network inside."""
+        with self._lock:
+            self._recover()
+            try:
+                yield
+            except BaseException:
+                self._recovered = False  # maybe left half-way: look again
+                raise
+
+    def recover(self):
+        """Finish what a crash interrupted, once after startup (or a failed
+        write), before the first read."""
+        if not self._recovered:
+            with self.exclusive():
+                pass
+
+    def _recover(self):
+        for path in (self.db_path, self.changes_path):
+            # An edit cut off before it committed. Only a writable connection
+            # rolls its journal back; read-only ones just fail on it. No edit
+            # is running while this holds the lock.
+            if os.path.isfile(path) and any(os.path.exists(path + s) for s in ("-journal", "-wal")):
+                con = sqlite3.connect(path)
+                try:
+                    con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                except sqlite3.DatabaseError:
+                    pass  # unreadable for another reason, which the checks report
+                finally:
+                    con.close()
+        self._finish_install()
+        self._recovered = True
 
     # -- config --------------------------------------------------------------
 
@@ -246,6 +345,12 @@ class Store:
         os.close(fd)
         return path
 
+    def discard(self, staged):
+        """Delete a staged file, if it's still there and no interrupted
+        install still has to put it in place."""
+        if not os.path.exists(self.install_path):
+            _remove(staged)
+
     # -- MMW's change times -------------------------------------------------
 
     def ensure_changes(self):
@@ -260,37 +365,25 @@ class Store:
         finally:
             con.close()
 
-    def stamp_changes(self, old_db, new_db):
-        """Record now (Unix ms, server clock) as the change time of every
-        transaction that differs between old_db and new_db: added, changed
-        or gone. A row synced from the app keeps the app's UTIME, which can
-        be from before the sync, so clients reading incrementally go by
+    def _stamp_changes(self, uids):
+        """Record now (Unix ms, server clock) as the change time of these
+        transactions. A row synced from the app keeps the app's UTIME, which
+        can be from before the sync, so clients reading incrementally go by
         this instead; API writes stamp their rows themselves (app.write_db).
         Rows never stamped go by their UTIME."""
-        old, new = _transactions(old_db), _transactions(new_db)
-        changed = [uid for uid in old.keys() | new.keys() if old.get(uid) != new.get(uid)]
-        if not changed:
+        if not uids:
             return
         self.ensure_changes()
         now = int(time.time() * 1000)
         con = sqlite3.connect(self.changes_path)
         try:
             con.executemany(f"INSERT OR REPLACE INTO {CHANGES_TABLE} (uid, changed) VALUES (?, ?)",
-                            [(uid, now) for uid in changed])
+                            [(uid, now) for uid in uids])
             con.commit()
         finally:
             con.close()
 
-    def _swap_in(self, staged):
-        if self.db_exists():
-            self.stamp_changes(self.db_path, staged)
-        for suffix in ("-journal", "-wal", "-shm"):
-            try:
-                os.remove(self.db_path + suffix)
-            except FileNotFoundError:
-                pass
-        os.replace(staged, self.db_path)
-        self._backed_up = False
+    # -- installing a database -------------------------------------------------
 
     def install_db(self, staged, source, name, **extra):
         """Validate the staged file and make it the working database, backing
@@ -298,60 +391,74 @@ class Store:
         the original file name, shown in the UI. Extra keyword args (e.g. the
         Drive file id/md5) are stored with the provenance. The file also
         becomes the sync base (it's what the app has), and a pending sync
-        is dropped. The staged file is consumed either way. Raises
-        UnsupportedDatabase if it isn't usable."""
-        try:
-            check_db_supported(staged)
-            with self._lock:
-                if self.db_exists():
-                    self.backup()
-                md5 = file_md5(staged)
-                self.set_base(staged)
-                self._swap_in(staged)
-                now = datetime.now().isoformat(timespec="seconds")
-                self.save_config({
-                    "db_source": source,
-                    "db_info": {
-                        "name": os.path.basename(name),
-                        "installed_at": now,
-                        "synced_at": now,
-                        "installed_md5": md5,
-                        **extra,
-                    },
-                })
-                self.clear_pending()
-        finally:
-            if os.path.exists(staged):
-                os.remove(staged)
+        is dropped. The staged file is consumed either way, but a pending
+        sync's snapshot only once it's installed. Raises UnsupportedDatabase
+        if it isn't usable."""
+        self._install(staged, staged, source, name, extra)
 
     def install_merged(self, merged, incoming, source, name, **extra):
         """Make a sync's merged database the working one. The one it replaces
         is backed up with the incoming snapshot alongside, and `incoming`
         becomes the new sync base. Until it's handed back to the app, the
-        working db has changes the app lacks ("unsynced"). Consumes
-        `merged`; `incoming` is left for the caller."""
+        working db has changes the app lacks ("unsynced"). Consumes `merged`
+        and drops the pending sync. The caller holds exclusive() from before
+        it read the working db to build `merged`."""
+        self._install(merged, incoming, source, name, {"unsynced": True, **extra}, {INCOMING_NAME: incoming})
+
+    def _install(self, staged, base, source, name, info, backup_extra=None):
+        """Everything that can fail on a bad file comes first and changes
+        nothing. Saving install.json settles it: from then on the install is
+        carried out, by _recover() if this one is cut off."""
         try:
-            check_db_supported(merged)
-            with self._lock:
-                self.backup(extra={INCOMING_NAME: incoming})
-                md5 = file_md5(merged)
-                self.set_base(incoming)
-                self._swap_in(merged)
+            with self.exclusive():
+                check_db_file(staged)
+                changed = []
+                if self.db_exists():
+                    self.backup(extra=backup_extra)
+                    changed = _changed_transactions(self.db_path, staged)
+                _copy_atomic(base, self.next_base_path)
+                _fsync(staged)
                 now = datetime.now().isoformat(timespec="seconds")
-                self.save_config({
-                    "db_source": source,
-                    "db_info": {
-                        "name": os.path.basename(name),
-                        "installed_at": now,
-                        "synced_at": now,
-                        "installed_md5": md5,
-                        "unsynced": True,
-                        **extra,
+                _save_json(self.install_path, {
+                    "staged": os.path.relpath(staged, self.root),
+                    "changed": changed,
+                    "config": {
+                        "db_source": source,
+                        "db_info": {
+                            "name": os.path.basename(name),
+                            "installed_at": now,
+                            "synced_at": now,
+                            "installed_md5": file_md5(staged),
+                            **info,
+                        },
                     },
                 })
+                self._finish_install()
         finally:
-            if os.path.exists(merged):
-                os.remove(merged)
+            if staged != self.incoming_path:  # a pending sync stays pending
+                self.discard(staged)
+
+    def _finish_install(self):
+        """Carry out the install in install.json, if there is one. Each step
+        can run again after a crash in any of them. The sync base only moves
+        once the working db has: the other way round, the app's changes
+        would look like ones undone here."""
+        todo = _load_json(self.install_path)
+        if not todo:
+            return
+        staged = os.path.join(self.root, todo["staged"])
+        if os.path.exists(staged):  # else it's already in place
+            for suffix in ("-journal", "-wal", "-shm"):
+                _remove(self.db_path + suffix)
+            _replace(staged, self.db_path)
+        self._backed_up = False
+        self._stamp_changes(todo["changed"])
+        if os.path.exists(self.next_base_path):
+            _replace(self.next_base_path, self.base_path)
+        shutil.rmtree(self.pushed_dir, ignore_errors=True)
+        self.save_config(todo["config"])
+        self.clear_pending()
+        os.remove(self.install_path)
 
     def db_info(self):
         return self.load_config().get("db_info") or {}
@@ -376,14 +483,14 @@ class Store:
     def set_base(self, src):
         """Record src as the snapshot this db and the app last had in
         common, and forget the states handed back to the app before it."""
-        with self._lock:
+        with self.exclusive():
             _copy_atomic(src, self.base_path)
             shutil.rmtree(self.pushed_dir, ignore_errors=True)
 
     def add_pushed(self, src):
         """Remember src as a state handed back to the app (uploaded to Drive
         or downloaded), which its next backup may descend from."""
-        with self._lock:
+        with self.exclusive():
             name = datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".mmbak"
             _copy_atomic(src, os.path.join(self.pushed_dir, name))
             for old in self._pushed()[PUSHED_KEEP:]:
@@ -411,18 +518,17 @@ class Store:
     def save_pending(self, staged, info):
         """Park a staged incoming snapshot until its merge is reviewed
         (replacing any earlier one)."""
-        with self._lock:
+        with self.exclusive():
             os.makedirs(self.sync_dir, exist_ok=True)
-            os.replace(staged, self.incoming_path)
+            _remove(self.pending_path)  # never the old details with the new file
+            _replace(staged, self.incoming_path)
             _save_json(self.pending_path, {**info, "started_at": datetime.now().isoformat(timespec="seconds")})
 
     def clear_pending(self):
-        with self._lock:
-            for path in (self.pending_path, self.incoming_path):
-                try:
-                    os.remove(path)
-                except FileNotFoundError:
-                    pass
+        """Drop the sync waiting for review. The caller holds exclusive(), so
+        an interrupted install isn't still waiting to use the snapshot."""
+        for path in (self.pending_path, self.incoming_path):
+            _remove(path)
 
     # -- backups -------------------------------------------------------------
 
@@ -475,7 +581,7 @@ class Store:
         returns the new folder. Uses SQLite's online backup API so the copy
         is consistent even if the file is open elsewhere. `extra`
         ({file name: path}) is copied in alongside."""
-        with self._lock:
+        with self.exclusive():
             folders = self._backup_folders()
             prev_dir = os.path.join(self.backup_dir, folders[-1]) if folders else None
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -498,7 +604,7 @@ class Store:
     def backup_once(self):
         """Back up the working db the first time it's about to be written
         after startup or after a new file was installed (unless turned off)."""
-        with self._lock:
+        with self.exclusive():
             if not self._backed_up and self.backup_settings()["on_first_write"]:
                 self.backup()
                 self._backed_up = True
@@ -524,6 +630,13 @@ def _transactions(path):
         return {row["uid"]: row for row in (dict(zip(cols, r)) for r in cur) if row.get("uid")}
     finally:
         con.close()
+
+
+def _changed_transactions(old_db, new_db):
+    """The uids of every transaction that differs between two databases:
+    added, changed or gone."""
+    old, new = _transactions(old_db), _transactions(new_db)
+    return sorted(uid for uid in old.keys() | new.keys() if old.get(uid) != new.get(uid))
 
 
 def user_dir(username):

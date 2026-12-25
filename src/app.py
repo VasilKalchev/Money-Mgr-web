@@ -75,6 +75,7 @@ def current_locale():
 def current_db_path():
     """The user's working database, or "" until one has been set up."""
     store = current_store()
+    store.recover()
     return store.db_path if store.db_exists() else ""
 
 
@@ -88,7 +89,7 @@ def current_db_mtime():
 
 def get_db(readonly=True):
     """A connection to the user's working database, with MMW's change log
-    attached as "mmw" (see dbstore.Store.stamp_changes)."""
+    attached as "mmw" (see dbstore.Store._stamp_changes)."""
     db_path = current_db_path()
     store = current_store()
     store.ensure_changes()
@@ -122,20 +123,22 @@ def write_db():
     """A writable connection for one edit (see edits.py), committed when the
     block finishes and discarded if it raises, so a refused edit writes
     nothing. Every transaction row it adds or changes gets MMW's change
-    time in the same commit."""
-    con = get_db(readonly=False)
-    try:
-        now = int(time.time() * 1000)
-        con.create_function("mmw_now_ms", 0, lambda: now)
-        for event in ("INSERT", "UPDATE"):
-            con.execute(f"CREATE TEMP TRIGGER mmw_stamp_{event.lower()} AFTER {event} ON main.INOUTCOME BEGIN "
-                        f"INSERT OR REPLACE INTO {dbstore.CHANGES_TABLE} (uid, changed) "
-                        f"VALUES (NEW.uid, mmw_now_ms()); END")
-        con.execute("BEGIN IMMEDIATE")
-        yield con
-        con.commit()
-    finally:
-        con.close()
+    time in the same commit. Holds the user's lock, so a sync can't replace
+    the file underneath it (see dbstore.Store.exclusive)."""
+    with current_store().exclusive():
+        con = get_db(readonly=False)
+        try:
+            now = int(time.time() * 1000)
+            con.create_function("mmw_now_ms", 0, lambda: now)
+            for event in ("INSERT", "UPDATE"):
+                con.execute(f"CREATE TEMP TRIGGER mmw_stamp_{event.lower()} AFTER {event} ON main.INOUTCOME BEGIN "
+                            f"INSERT OR REPLACE INTO {dbstore.CHANGES_TABLE} (uid, changed) "
+                            f"VALUES (NEW.uid, mmw_now_ms()); END")
+            con.execute("BEGIN IMMEDIATE")
+            yield con
+            con.commit()
+        finally:
+            con.close()
 
 
 # ---------------------------------------------------------------------------
@@ -598,8 +601,10 @@ def upload_db():
     staged = store.staging_path()
     f.save(staged)
     try:
-        store.install_db(staged, "manual", f.filename)
-    except UnsupportedDatabase as e:
+        with dbsync.syncing(store):
+            store.install_db(staged, "manual", f.filename)
+    except (UnsupportedDatabase, dbsync.SyncError) as e:
+        store.discard(staged)
         flash(f"{os.path.basename(f.filename)} was not installed: {e}", "error")
         return redirect(url_for("setup" if first_run else "settings"))
     flash(f"Installed {os.path.basename(f.filename)}.", "ok")
@@ -738,7 +743,11 @@ def sync_upload():
 def sync_review():
     """Review a pending merge: what each side changed, and any conflicts,
     likely duplicates or problems."""
-    view = dbsync.review(current_store())
+    try:
+        view = dbsync.review(current_store())
+    except dbsync.SyncError as e:
+        flash(f"Sync failed: {e}", "error")
+        view = None
     if view is None:
         return redirect(url_for("settings"))
     return render_template("sync.html", v=view)
@@ -758,8 +767,7 @@ def sync_apply():
 
 @app.route("/sync/cancel", methods=["POST"])
 def sync_cancel():
-    dbsync.cancel(current_store())
-    flash("Sync cancelled. Nothing was changed.", "ok")
+    _run_sync(dbsync.cancel)
     return redirect(url_for("settings"))
 
 

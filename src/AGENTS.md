@@ -91,7 +91,9 @@ version only after checking its schema against `docs/MM_DB_SCHEMA.md`.
 - `read_db()`: a read-only connection for a request's reads, which it
   passes to `reads` functions.
 - `write_db()`: a writable connection for one edit, committed when the
-  `with` block ends and discarded if it raises. Temp triggers stamp every
+  `with` block ends and discarded if it raises. It holds the user's lock
+  (`Store.exclusive()`, see "Locks" in `docs/SYNC.md`), so never write the
+  working db any other way. Temp triggers stamp every
   `INOUTCOME` row it inserts or updates in the change log, in the same
   commit.
 - Row factory is `sqlite3.Row`, so results are accessed by column name.

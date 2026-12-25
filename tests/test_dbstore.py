@@ -1,5 +1,7 @@
 import os
+import shutil
 import sqlite3
+import threading
 
 import pytest
 
@@ -178,12 +180,203 @@ def test_adopt_legacy_data_noops(data_dir):
     assert (data_dir / "config.json").exists()
 
 
-def test_stamp_changes_marks_rows_that_differ(data_dir, make_mmbak):
-    store = dbstore.store_for("alice")
-    old, new = make_mmbak(), make_mmbak()
+def test_install_stamps_rows_that_differ(store, make_mmbak):
+    store.install_db(make_mmbak(), "manual", "a.mmbak")
+    new = make_mmbak()
     mmbak.execute(new, "UPDATE INOUTCOME SET ZCONTENT = 'x' WHERE uid = 't1'")
     mmbak.execute(new, "DELETE FROM INOUTCOME WHERE uid = 't2'")
     mmbak.add_tx(new, "t9")
-    store.stamp_changes(old, new)
+    store.install_db(new, "manual", "b.mmbak")
     rows = mmbak.query(store.changes_path, f"SELECT uid FROM {dbstore.CHANGES_TABLE} ORDER BY uid")
     assert [r["uid"] for r in rows] == ["t1", "t2", "t9"]
+
+
+# -- files that can't be used -----------------------------------------------------
+
+def damage(path):
+    """Overwrite pages in the middle, leaving the header readable."""
+    with open(path, "r+b") as f:
+        f.seek(4096)
+        f.write(b"\xff" * 8192)
+    assert dbstore.db_user_version(path) == (19, None)
+    return path
+
+
+def foreign(path):
+    """A database of the right version that isn't Money Manager's."""
+    os.remove(path)
+    mmbak.execute(path, "CREATE TABLE foo (x)")
+    mmbak.execute(path, "PRAGMA user_version = 19")
+    return path
+
+
+@pytest.mark.parametrize("spoil, why", [(damage, "damaged"), (foreign, "isn't a Money Manager database")])
+def test_install_of_an_unusable_file_changes_nothing(store, make_mmbak, spoil, why):
+    store.install_db(make_mmbak(), "manual", "a.mmbak")
+    store.add_pushed(store.db_path)
+    before = state(store)
+    bad = spoil(make_mmbak())
+    with pytest.raises(UnsupportedDatabase, match=why):
+        store.install_db(bad, "manual", "b.mmbak")
+    assert state(store) == before and not os.path.exists(bad)
+    assert store.backup_count() == 0
+
+
+# -- crashes ----------------------------------------------------------------------
+
+def state(store):
+    """What an install changes, together."""
+    def md5(path):
+        return os.path.isfile(path) and dbstore.file_md5(path)
+
+    return {"db": md5(store.db_path), "base": md5(store.base_path), "pushed": len(store._pushed()),
+            "name": store.db_info().get("name"), "unsynced": store.unsynced(), "pending": store.load_pending()}
+
+
+def run_and_die(fn, step, after):
+    """Run fn in a child process that dies, as if killed, right before (or
+    after) the step-th time it renames or removes something. True if it
+    died, False if it finished first."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            count = 0
+
+            def deadly(real):
+                def call(*args, **kwargs):
+                    nonlocal count
+                    count += 1
+                    mine = count == step
+                    if mine and not after:
+                        os._exit(9)
+                    try:
+                        return real(*args, **kwargs)
+                    finally:  # removing what isn't there counts too
+                        if mine:
+                            os._exit(9)
+                return call
+
+            os.replace, os.remove, shutil.rmtree = deadly(os.replace), deadly(os.remove), deadly(shutil.rmtree)
+            fn()
+            os._exit(0)
+        finally:
+            os._exit(1)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    assert code in (0, 9)
+    return code == 9
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_a_crash_during_an_install_leaves_the_old_or_the_new_state(tmp_path, make_mmbak, after):
+    def prepare(name):
+        """A store with an edited db, a pushed state and a pending sync, and
+        the merged file ready to install."""
+        s = Store(str(tmp_path / name))
+        os.makedirs(s.db_dir)
+        s.install_db(shutil.copy(original, s.staging_path()), "manual", "a.mmbak")
+        s.save_backup_settings(keep=0, on_first_write=True, diff=False)
+        mmbak.execute(s.db_path, "UPDATE INOUTCOME SET ZCONTENT = 'here' WHERE uid = 't1'")
+        s.add_pushed(s.db_path)
+        s.save_pending(shutil.copy(app, s.staging_path()), {"source": "manual", "name": "b.mmbak"})
+        return s, shutil.copy(merged, s.staging_path())
+
+    original, app, merged = make_mmbak(), make_mmbak(), make_mmbak()
+    for path in (app, merged):
+        mmbak.add_tx(path, "app1")
+    mmbak.execute(merged, "UPDATE INOUTCOME SET ZCONTENT = 'here' WHERE uid = 't1'")
+
+    s, staged = prepare("done")
+    s.install_merged(staged, s.incoming_path, "manual", "b.mmbak")
+    new = state(s)
+    assert new["db"] == dbstore.file_md5(merged) and new["base"] == dbstore.file_md5(app) and not new["pending"]
+
+    seen = []
+    for step in range(1, 100):
+        s, staged = prepare(f"crash{step}")
+        old = state(s)
+        if not run_and_die(lambda: s.install_merged(staged, s.incoming_path, "manual", "b.mmbak"), step, after):
+            break
+        restarted = Store(s.root)
+        restarted.recover()
+        now = state(restarted)
+        assert now in (old, new), f"step {step}"
+        assert not os.path.exists(restarted.install_path)
+        if now == new:
+            stamped = mmbak.query(s.changes_path, f"SELECT uid FROM {dbstore.CHANGES_TABLE}")
+            assert [r["uid"] for r in stamped] == ["app1"]
+        seen.append(now == new)
+    else:
+        pytest.fail("the install never finished")
+    assert seen == sorted(seen) and set(seen) == {False, True}  # old up to some step, new from there on
+
+
+def test_a_failed_step_is_finished_before_the_next_edit(store, make_mmbak, monkeypatch):
+    store.install_db(make_mmbak(), "manual", "a.mmbak")
+    new = make_mmbak()
+    mmbak.add_tx(new, "app1")
+    md5 = dbstore.file_md5(new)
+
+    def full(partial):
+        raise OSError("No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(store, "save_config", full)
+        with pytest.raises(OSError):
+            store.install_db(new, "manual", "b.mmbak")
+    with store.exclusive():
+        assert store.db_info()["name"] == "b.mmbak"
+        assert dbstore.file_md5(store.db_path) == dbstore.file_md5(store.base_path) == md5
+
+
+def crash_mid_edit(path):
+    """Die in the middle of a large update, after SQLite started writing to
+    the file itself, leaving the journal that undoes it."""
+    con = sqlite3.connect(path)
+    con.executemany("INSERT INTO INOUTCOME (uid, ZCONTENT) VALUES (?, ?)", [(f"y{i}", "z" * 300) for i in range(2000)])
+    con.commit()
+    con.close()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            con = sqlite3.connect(path)
+            con.execute("PRAGMA cache_size = 5")
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("UPDATE INOUTCOME SET ZCONTENT = 'half'")
+        finally:
+            os._exit(9)
+    os.waitpid(pid, 0)
+    assert dbstore.db_user_version(path)[0] is None  # what every page ran into
+
+
+def test_an_edit_cut_off_by_a_crash_is_rolled_back(store, make_mmbak):
+    store.install_db(make_mmbak(), "manual", "a.mmbak")
+    crash_mid_edit(store.db_path)
+    restarted = Store(store.root)
+    restarted.recover()
+    dbstore.check_db_file(store.db_path)
+    assert mmbak.query(store.db_path, "SELECT COUNT(*) FROM INOUTCOME WHERE ZCONTENT = 'half'")[0][0] == 0
+
+
+def test_the_app_opens_after_a_crash_mid_edit(client, monkeypatch):
+    crash_mid_edit(dbstore.store_for("alice").db_path)
+    monkeypatch.setattr(dbstore, "_stores", {})  # a restart
+    assert client.get("/api/app/meta").status_code == 200
+    r = client.patch("/api/transactions/t1", json={"field": "ZCONTENT", "value": "after"}, headers=client.csrf)
+    assert r.status_code == 200
+
+
+# -- one writer at a time ---------------------------------------------------------
+
+def test_exclusive_keeps_other_threads_out(store):
+    entered = threading.Event()
+
+    def other():
+        with store.exclusive():
+            entered.set()
+
+    t = threading.Thread(target=other)
+    with store.exclusive():
+        t.start()
+        assert not entered.wait(0.2)
+    t.join(5)
+    assert entered.is_set()
