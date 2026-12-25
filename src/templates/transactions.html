@@ -1164,8 +1164,12 @@ function populateAddCategory() {
 addType.addEventListener('change', populateAddCategory);
 addRoot.addEventListener('change', () => populateSubSelect(addSub, addRoot.dataset.type, addRoot.value, null));
 
+// True from sending the new transaction until the page reloads with it (or
+// it's refused), so a second Enter or click can't add it twice.
+let addingTx = false;
 async function submitAddTx(e) {
   e.preventDefault();
+  if (addingTx) return false;
   const type = addType.value;
   const isAdj = type === '7' || type === '8';
   const isTransfer = type === '3';
@@ -1198,13 +1202,20 @@ async function submitAddTx(e) {
     alert('Enter the date as YYYY-MM-DD and the time as HH:MM:SS (or just the digits, e.g. 20260913 and 205510).');
     return false;
   }
-  const resp = await fetch('/api/transactions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await resp.json();
+  addingTx = true;
+  let data;
+  try {
+    const resp = await fetch('/api/transactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    data = await resp.json();
+  } catch (err) {
+    data = { error: "can't reach the server" };
+  }
   if (!data.ok) {
+    addingTx = false;
     alert('Failed to add transaction: ' + (data.error || 'unknown error'));
     return false;
   }

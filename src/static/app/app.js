@@ -163,6 +163,22 @@ async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
+// Run a save, one at a time: a second tap while it's under way must not
+// write the same thing again.
+let saving = false;
+async function once(fn) {
+  if (saving) {
+    toast('Still saving...');
+    return;
+  }
+  saving = true;
+  try {
+    await fn();
+  } finally {
+    saving = false;
+  }
+}
+
 // GET answers, kept until anything is written.
 const cache = new Map();
 function cached(path) {
@@ -844,6 +860,10 @@ async function saveBookmark() {
 }
 
 async function modifyBalance() {
+  if (saving) {
+    toast('Still saving...');
+    return;
+  }
   const { uid } = page;
   let d;
   try {
@@ -868,16 +888,18 @@ async function modifyBalance() {
     toast('The balance is already that.');
     return;
   }
-  try {
-    await api('/api/app/transactions', { method: 'POST', body: {
-      type: diff > 0 ? '7' : '8', account: uid, amount: Math.abs(diff), date: iso(new Date()), time: nowTime() } });
-  } catch (e) {
-    toast(e.message);
-    return;
-  }
-  cache.clear();
-  toast(`The balance is now ${money(d.closing + diff, cur)}.`);
-  if (page && page.kind === 'account') renderAccountPage();
+  await once(async () => {
+    try {
+      await api('/api/app/transactions', { method: 'POST', body: {
+        type: diff > 0 ? '7' : '8', account: uid, amount: Math.abs(diff), date: iso(new Date()), time: nowTime() } });
+    } catch (e) {
+      toast(e.message);
+      return;
+    }
+    cache.clear();
+    toast(`The balance is now ${money(d.closing + diff, cur)}.`);
+    if (page && page.kind === 'account') renderAccountPage();
+  });
 }
 
 // Search: the note and description, with filters, as in the app.
@@ -1460,7 +1482,22 @@ function changes() {
   return out;
 }
 
+// After a form's save or delete: leave it, unless it was left meanwhile.
+function formSaved(form) {
+  cache.clear();
+  form.saved = true;
+  if (F === form) {
+    back();
+  } else {
+    routeKey = null;
+    onRoute();
+  }
+}
+
 async function save(again) {
+  const form = F;
+  // Saved, and closing.
+  if (!form || form.saved) return;
   if (PADS[F.panel]) finishAmount(F.panel);
   const t = F.type;
   const fee = t === '3' && F.feeOn && evalAmount(F.fee) > 0;
@@ -1495,29 +1532,27 @@ async function save(again) {
     toast(e.message);
     return;
   }
-  cache.clear();
-  if (again) {
+  if (again && F === form) {
+    cache.clear();
     F.blank = true;
     toast('Saved.');
     Object.assign(F, { category: '', amount: '', note: '', description: '', fee: '', fee_category: '', feeOn: false });
     setPanel(t === '0' || t === '1' ? 'category' : 'amount');
   } else {
-    F.saved = true;
-    back();
+    formSaved(form);
   }
 }
 
 async function remove() {
-  if (!confirm('Delete this transaction?')) return;
+  const form = F;
+  if (!form || form.saved || !confirm('Delete this transaction?')) return;
   try {
     await api(`/api/app/transactions/${encodeURIComponent(F.uid)}`, { method: 'DELETE' });
   } catch (e) {
     toast(e.message);
     return;
   }
-  cache.clear();
-  F.saved = true;
-  back();
+  formSaved(form);
 }
 
 function copy() {
@@ -1658,7 +1693,7 @@ const ACTIONS = {
     F.feeOn = !F.feeOn;
     setPanel(F.feeOn ? 'fee' : null);
   },
-  bookmark: () => saveBookmark(),
+  bookmark: () => once(saveBookmark),
   bookmarks: () => go('#/bookmarks'),
   go: el => go(el.dataset.hash),
   manage: el => go(el.dataset.what === 'categories'
@@ -1741,9 +1776,9 @@ const ACTIONS = {
     }
   },
   key: el => pressKey(el.dataset.key),
-  save: () => save(false),
-  continue: () => save(true),
-  delete: () => remove(),
+  save: () => once(() => save(false)),
+  continue: () => once(() => save(true)),
+  delete: () => once(remove),
   copy: () => copy(),
 };
 

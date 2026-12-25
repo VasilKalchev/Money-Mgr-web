@@ -116,16 +116,42 @@ def test_editor_stages_nothing_for_the_amount_already_there(client):
     assert edit_amount(client, "de-DE", "10")["staged"] == []
 
 
-@pytest.mark.parametrize("typed, sent", [("12,75", [12.75]), ("12.75", [])])
-def test_editor_add_form_reads_the_amount_the_same_way(client, typed, sent):
+def add_in_editor(client, typed, test):
+    """run_page() on the editor in German, with the add form filled in."""
     dbstore.store_for("alice").save_config({"locale": "de-DE"})
     page = client.get("/editor/transactions").get_data(as_text=True)
-    assert run_page(page, """
-        await submitAddTx({ preventDefault() {} });
-        return sent.map(r => r.body.amount);""", {
+    return run_page(page, "const submit = () => submitAddTx({ preventDefault() {} });" + test, {
         "#add-type": {"value": "1"}, "#add-account": {"value": "a1"}, "#add-sub": {"value": "c-food"},
         "#add-date": {"value": "2024-04-01"}, "#add-time": {"value": "10:00:00"}, "#add-amount": {"value": typed},
-    }) == sent
+    })
+
+
+@pytest.mark.parametrize("typed, sent", [("12,75", [12.75]), ("12.75", [])])
+def test_editor_add_form_reads_the_amount_the_same_way(client, typed, sent):
+    assert add_in_editor(client, typed, "await submit(); return sent.map(r => r.body.amount);") == sent
+
+
+def test_editor_adds_once_on_a_double_click(client):
+    assert add_in_editor(client, "5", """
+        let answer;
+        answerWrites = new Promise(resolve => { answer = resolve; });
+        const first = submit();
+        await submit();
+        answer();
+        await first;
+        // The page is reloading.
+        await submit();
+        return sent.length;""") == 1
+
+
+def test_editor_can_add_again_after_a_failure(client):
+    d = add_in_editor(client, "5", """
+        answerWrites = Promise.reject(new Error('offline'));
+        await submit();
+        answerWrites = null;
+        await submit();
+        return { sent: sent.length, alerts };""")
+    assert d["sent"] == 2 and len(d["alerts"]) == 1
 
 
 # -- the app ---------------------------------------------------------------------
@@ -288,3 +314,51 @@ def test_a_receiving_row_without_its_sending_one_shows_its_own_currency(client):
 def test_a_received_amount_must_be_more_than_nothing(client):
     uid, _ = add_transfer(client)
     assert edit_transfer(client, uid, "F.to_amount = '5-10';")["sent"] == []
+
+
+# -- one save at a time ----------------------------------------------------------
+
+FILL = """
+    await openForm('add', []);
+    Object.assign(F, { account: 'a1', category: 'c-food', amount: '5' });
+    let answer;
+    answerWrites = new Promise(resolve => { answer = resolve; });
+    let left = 0;
+    history.back = () => { left += 1; };
+"""
+
+
+@pytest.mark.parametrize("button", ["save", "continue"])
+def test_a_double_tap_adds_once(client, button):
+    d = run_app(client, FILL + f"""
+        const first = ACTIONS.{button}();
+        await ACTIONS.{button}();
+        await ACTIONS.save();
+        answer();
+        await first;
+        // Until the form has closed.
+        await ACTIONS.{button}();
+        return {{ sent: sent.length, left }};""")
+    assert d == {"sent": 1, "left": 1 if button == "save" else 0}
+
+
+def test_a_failed_save_can_be_tried_again(client):
+    assert run_app(client, FILL + """
+        const ok = fetch;
+        fetch = async () => { throw new Error('offline'); };
+        await ACTIONS.save();
+        fetch = ok;
+        answer();
+        await ACTIONS.save();
+        return { sent: sent.length, left };""") == {"sent": 1, "left": 1}
+
+
+def test_a_form_left_while_saving_leaves_the_next_one_alone(client):
+    assert run_app(client, FILL + """
+        const first = ACTIONS.save();
+        await openForm('add', []);
+        F.amount = '7';
+        F.hash = location.hash = '#/add';
+        answer();
+        await first;
+        return { left, amount: F.amount, saved: !!F.saved };""") == {"left": 0, "amount": "7", "saved": False}

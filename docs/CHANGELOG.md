@@ -48,6 +48,8 @@ Notable changes to Money Mgr web. The format follows
   to the wrong side. It now opens as the same transfer from either side, and
   one across currencies shows what was sent and what was received, each
   editable.
+- A double tap on Save, or a second Enter in the editor's add form, added
+  the transaction twice.
 - Sync no longer deletes transactions, categories or accounts that are
   missing from the app's backup. The app never removes these rows (it
   marks them deleted), so a missing row is one the app never got, for
