@@ -505,6 +505,16 @@ def get_transaction(con, uid):
     return rows[0] if rows else None
 
 
+def get_transfer_fee(con, uid):
+    """The live fee row (uid, AMOUNT_ACCOUNT, ctgUid) of uid's transfer, or None."""
+    rows = _rows(con, """
+        SELECT f.uid, f.AMOUNT_ACCOUNT, f.ctgUid FROM INOUTCOME i
+        JOIN INOUTCOME f ON f.txUidFee = i.txUidFee AND f.DO_TYPE = '1' AND f.IS_DEL = 0
+        WHERE i.uid = ? AND i.DO_TYPE IN ('3', '4') AND IFNULL(i.txUidFee, '') <> ''
+    """, (uid,))
+    return rows[0] if rows else None
+
+
 def transfer_other_uid(con, uid):
     """The uid of the other row of uid's transfer, or None if it isn't one."""
     rows = _rows(con, """

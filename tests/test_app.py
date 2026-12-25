@@ -272,9 +272,122 @@ def test_a_transfer_with_a_fee(client):
     assert get(client, "/api/app/days?from=2024-04-02&to=2024-04-02")["days"] == []
 
 
+def fee_rows():
+    return mmbak.query(db_path(), "SELECT uid, assetUid, AMOUNT_ACCOUNT, ctgUid, WDATE, ZDATE, txUidFee, IS_DEL "
+                                  "FROM INOUTCOME WHERE DO_TYPE = '1' AND txUidFee <> '' AND IS_DEL = 0")
+
+
+def test_edit_a_transfers_fee(client):
+    uid = post(client, "/api/app/transactions", type="3", account="a1", to_account="a2", amount=100,
+               date="2024-04-02", time="09:00").get_json()["uid"]
+    t = get(client, f"/api/app/transactions/{uid}")["transaction"]
+    assert (t["fee"], t["fee_category"]) == (None, "")
+    # A fee needs a category when it's new.
+    assert patch(client, f"/api/app/transactions/{uid}", fee=2).status_code == 400
+    assert patch(client, f"/api/app/transactions/{uid}", fee=2, fee_category="c-fun").status_code == 200
+    [fee] = fee_rows()
+    legs = mmbak.query(db_path(), "SELECT uid, DO_TYPE, ZDATE, txUidFee FROM INOUTCOME WHERE txUidTrans = "
+                                  "(SELECT txUidTrans FROM INOUTCOME WHERE uid = ?) ORDER BY DO_TYPE", (uid,))
+    assert (fee["assetUid"], fee["AMOUNT_ACCOUNT"], fee["ctgUid"]) == ("a1", 2, "c-fun")
+    assert all(leg["txUidFee"] == fee["txUidFee"] for leg in legs)
+    assert int(fee["ZDATE"]) == int(legs[0]["ZDATE"]) + 1
+    # Either leg shows it, and changes it in place.
+    mirror = legs[1]["uid"]
+    t = get(client, f"/api/app/transactions/{mirror}")["transaction"]
+    assert (t["fee"], t["fee_category"]) == (2, "c-fun")
+    assert patch(client, f"/api/app/transactions/{mirror}", fee=3.5, fee_category="c-food").status_code == 200
+    [again] = fee_rows()
+    assert (again["uid"], again["AMOUNT_ACCOUNT"], again["ctgUid"]) == (fee["uid"], 3.5, "c-food")
+    # It follows the transfer's date.
+    patch(client, f"/api/app/transactions/{uid}", date="2024-04-05")
+    [moved] = fee_rows()
+    leg = mmbak.query(db_path(), "SELECT ZDATE FROM INOUTCOME WHERE uid = ?", (uid,))[0]
+    assert moved["WDATE"] == "2024-04-05" and int(moved["ZDATE"]) == int(leg["ZDATE"]) + 1
+    # 0 removes it and unties the legs.
+    assert patch(client, f"/api/app/transactions/{uid}", fee=0, fee_category="").status_code == 200
+    assert fee_rows() == []
+    assert get(client, f"/api/app/transactions/{uid}")["transaction"]["fee"] is None
+    assert [r["txUidFee"] for r in mmbak.query(db_path(), "SELECT txUidFee FROM INOUTCOME WHERE uid IN (?, ?)",
+                                               (uid, mirror))] == ["", ""]
+
+
+def add_transfer(client, **extra):
+    return post(client, "/api/app/transactions", type="3", account="a1", to_account="a2", amount=100,
+                date="2024-04-02", time="09:00", **extra).get_json()["uid"]
+
+
+def other_leg(uid):
+    return mmbak.query(db_path(), "SELECT uid FROM INOUTCOME WHERE uid <> ? AND txUidTrans = "
+                                  "(SELECT txUidTrans FROM INOUTCOME WHERE uid = ?)", (uid, uid))[0]["uid"]
+
+
+@pytest.mark.parametrize("leg", ["sending", "receiving"])
+@pytest.mark.parametrize("currency, rate", [("cur-eur", 1), ("cur-usd", 0.9)])
+def test_a_new_fee_goes_on_the_sending_account(client, leg, currency, rate):
+    mmbak.execute(db_path(), "UPDATE ASSETS SET currencyUid = ? WHERE uid = 'a1'", (currency,))
+    mmbak.execute(db_path(), "UPDATE CURRENCY SET RATE = ? WHERE uid = ?", (rate, currency))
+    uid = add_transfer(client)
+    target = uid if leg == "sending" else other_leg(uid)
+    assert patch(client, f"/api/app/transactions/{target}", fee=10, fee_category="c-fun").status_code == 200
+    [fee] = fee_rows()
+    row = mmbak.query(db_path(), "SELECT currencyUid, ZMONEY FROM INOUTCOME WHERE uid = ?", (fee["uid"],))[0]
+    assert (fee["assetUid"], row["currencyUid"], float(row["ZMONEY"])) == ("a1", currency, round(10 * rate, 2))
+
+
+def test_a_fee_added_with_a_new_sending_account_goes_on_it(client):
+    mmbak.execute(db_path(), "INSERT INTO ASSETS (uid, currencyUid) VALUES ('a9', 'cur-eur')")
+    uid = add_transfer(client)
+    r = patch(client, f"/api/app/transactions/{uid}", account="a9", date="2024-04-07", fee=2, fee_category="c-fun")
+    assert r.status_code == 200
+    [fee] = fee_rows()
+    assert (fee["assetUid"], fee["WDATE"]) == ("a9", "2024-04-07")
+    # And it follows a later move of both, or of the time alone.
+    patch(client, f"/api/app/transactions/{uid}", account="a1", date="2024-04-09")
+    patch(client, f"/api/app/transactions/{uid}", time="17:45")
+    [moved] = fee_rows()
+    leg = mmbak.query(db_path(), "SELECT ZDATE FROM INOUTCOME WHERE uid = ?", (uid,))[0]
+    assert (moved["assetUid"], moved["WDATE"], int(moved["ZDATE"])) == ("a1", "2024-04-09", int(leg["ZDATE"]) + 1)
+
+
+def test_a_refused_fee_changes_nothing(client):
+    uid = add_transfer(client, note="before")
+    for body, error in [({"fee": 2}, "needs a category"), ({"fee": -1, "fee_category": "c-fun"}, "positive"),
+                        ({"fee": 2, "fee_category": "nope"}, "unknown category"),
+                        ({"fee_category": "c-fun"}, "give fee with fee_category")]:
+        r = patch(client, f"/api/app/transactions/{uid}", note="after", **body)
+        assert r.status_code == 400 and error in r.get_json()["error"]
+    assert get(client, f"/api/app/transactions/{uid}")["transaction"]["note"] == "before"
+    assert fee_rows() == []
+
+
+def test_no_fee_for_a_missing_or_deleted_transfer(client):
+    assert patch(client, "/api/app/transactions/nope", fee=2, fee_category="c-fun").status_code == 404
+    uid = add_transfer(client)
+    mmbak.execute(db_path(), "UPDATE INOUTCOME SET IS_DEL = 1")
+    assert patch(client, f"/api/app/transactions/{uid}", fee=2, fee_category="c-fun").status_code == 404
+    assert fee_rows() == []
+
+
+def test_a_deleted_fee_is_left_alone(client):
+    # As the app can leave it: the fee row deleted, the legs still tied to it.
+    uid = add_transfer(client, fee=2, fee_category="c-fun")
+    [old] = fee_rows()
+    mmbak.execute(db_path(), "UPDATE INOUTCOME SET IS_DEL = 1 WHERE uid = ?", (old["uid"],))
+    patch(client, f"/api/app/transactions/{uid}", date="2024-04-05")
+    assert mmbak.query(db_path(), "SELECT WDATE FROM INOUTCOME WHERE uid = ?", (old["uid"],))[0]["WDATE"] \
+        == "2024-04-02"
+    assert patch(client, f"/api/app/transactions/{uid}", fee=3, fee_category="c-fun").status_code == 200
+    [new] = fee_rows()
+    assert (new["uid"] != old["uid"], new["txUidFee"], new["WDATE"]) == (True, old["txUidFee"], "2024-04-05")
+
+
 def test_a_fee_is_only_for_transfers(client):
     r = post(client, "/api/app/transactions", type="1", account="a1", category="c-fun", amount=1, date="2024-04-02",
              fee=1, fee_category="c-fun")
+    assert r.status_code == 400 and "only for transfers" in r.get_json()["error"]
+    uid = post(client, "/api/app/transactions", type="1", account="a1", category="c-fun", amount=1,
+               date="2024-04-02").get_json()["uid"]
+    r = patch(client, f"/api/app/transactions/{uid}", fee=1, fee_category="c-fun")
     assert r.status_code == 400 and "only for transfers" in r.get_json()["error"]
 
 

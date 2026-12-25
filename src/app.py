@@ -1402,12 +1402,14 @@ def app_account(uid):
 def app_transaction(uid):
     """One transaction as the edit form shows it: its amount in its
     account's currency, and as entered (entered_currency: the currency's
-    uid)."""
+    uid), and a transfer's fee (null if none) in the sending account's."""
     with read_db() as con:
         r = reads.get_transaction(con, uid)
+        fee = reads.get_transfer_fee(con, uid) if r else None
     if not r:
         raise ApiError("not found", 404)
     return jsonify(ok=True, transaction={
+        "fee": _num_or_none(fee["AMOUNT_ACCOUNT"]) if fee else None, "fee_category": fee["ctgUid"] if fee else "",
         "uid": r["uid"], "type": r["DO_TYPE"], "date": r["WDATE"], "time": (r["tx_time"] or "")[:5],
         "account": r["account_uid"], "to_account": r["to_account_uid"], "category": r["ctgUid"] or "",
         "amount": _num_or_none(r["AMOUNT_ACCOUNT"]), "currency": r["account_currency_uid"],
@@ -1629,9 +1631,18 @@ def app_add_transaction():
 
 @app.route("/api/app/transactions/<uid>", methods=["PATCH"])
 def app_edit_transaction(uid):
-    """The fields that changed, as edits.update_transaction takes them."""
+    """The fields that changed, as edits.update_transaction takes them, and
+    a transfer's fee and fee_category, as edits.set_transfer_fee does."""
+    data = _json_body()
+    fee = {k: data.pop(k) for k in ("fee", "fee_category") if k in data}
+    if fee and "fee" not in fee:
+        raise ApiError("give fee with fee_category")
     with write_db() as con:
-        edits.update_transaction(con, uid, _json_body())
+        if data or not fee:
+            edits.update_transaction(con, uid, data)
+        # After the rest, so a fee added with a new sending account goes on it.
+        if fee:
+            edits.set_transfer_fee(con, uid, fee.get("fee"), fee.get("fee_category"))
     return jsonify(ok=True)
 
 

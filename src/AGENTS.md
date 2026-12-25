@@ -122,7 +122,7 @@ transfers or balance adjustments), each row converted to the main currency
 
 Every write outside sync goes through `edits.py`, with a connection from
 `write_db()`: `create_transaction` (a transfer's fee too),
-`update_transaction`, `delete_transaction`, `create_account`,
+`update_transaction`, `set_transfer_fee`, `delete_transaction`, `create_account`,
 `update_account`, `move_account`, `create_category`, `update_category`,
 `move_category`, `delete_category`, `create_bookmark` and
 `delete_bookmark`. New rows take the column values the app writes

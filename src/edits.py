@@ -277,18 +277,8 @@ def create_transaction(con, data):
              to_account_uid, account_uid, to_currency_uid, tx_uid_trans, fee_link, now_ms),
         )
         if fee:
-            # The app stamps the fee a millisecond after the transfer.
-            con.execute(
-                """
-                INSERT INTO INOUTCOME
-                    (uid, WDATE, ZDATE, DO_TYPE, ZCONTENT, ZDATA, AMOUNT_ACCOUNT, IN_ZMONEY, ZMONEY,
-                     assetUid, toAssetUid, currencyUid, ctgUid, txUidTrans, txUidFee,
-                     IS_DEL, CARDDIVIDMONTH, MARK, syncVersion, isSynced, UTIME)
-                VALUES (?, ?, ?, '1', ?, '', ?, ?, ?, ?, '', ?, ?, '', ?, 0, '0', 0, 0, 0, ?)
-                """,
-                (str(uuid.uuid4()), date_str, str(int(zdate) + 1), data.get("fee_note", "") or "",
-                 fee, fee, round(fee * rate, 2), account_uid, currency_uid, data["fee_category"], fee_link, now_ms),
-            )
+            _insert_fee(con, fee_link, date_str, zdate, data.get("fee_note", "") or "", fee, rate,
+                        account_uid, currency_uid, data["fee_category"], now_ms)
         return uid
 
     con.execute(
@@ -306,14 +296,80 @@ def create_transaction(con, data):
     return uid
 
 
+def _insert_fee(con, link, date_str, zdate, note, fee, rate, account_uid, currency_uid, category_uid, now_ms):
+    """A transfer's fee row: an expense on the sending account, tied to the
+    legs by link (txUidFee). The app stamps it a millisecond after them."""
+    con.execute(
+        """
+        INSERT INTO INOUTCOME
+            (uid, WDATE, ZDATE, DO_TYPE, ZCONTENT, ZDATA, AMOUNT_ACCOUNT, IN_ZMONEY, ZMONEY,
+             assetUid, toAssetUid, currencyUid, ctgUid, txUidTrans, txUidFee,
+             IS_DEL, CARDDIVIDMONTH, MARK, syncVersion, isSynced, UTIME)
+        VALUES (?, ?, ?, '1', ?, '', ?, ?, ?, ?, '', ?, ?, '', ?, 0, '0', 0, 0, 0, ?)
+        """,
+        (str(uuid.uuid4()), date_str, str(int(zdate) + 1), note, fee, fee, round(fee * rate, 2),
+         account_uid, currency_uid, category_uid, link, now_ms),
+    )
+
+
+def set_transfer_fee(con, uid, fee, category=None):
+    """Give the transfer uid (either row) a fee of fee in the sending
+    account's currency, change the one it has, or with fee 0, None or ''
+    remove it. category: the fee's expense category, which a new fee needs
+    and an existing one keeps if it isn't given."""
+    row = _find(con, "SELECT DO_TYPE, WDATE, ZDATE, assetUid, toAssetUid, txUidTrans, txUidFee "
+                     "FROM INOUTCOME WHERE uid = ? AND IFNULL(IS_DEL, 0) = 0", uid)
+    if not row:
+        raise EditError("not found", 404)
+    if row["DO_TYPE"] not in ("3", "4"):
+        raise EditError("a fee is only for transfers")
+    remove = fee in (None, "", 0)
+    if not remove:
+        fee = _amount_arg(fee, "fee")
+        if category is not None:
+            _check_category(con, category, 1)
+    link = row["txUidFee"] or ""
+    legs = [r["uid"] for r in _rows(con, "SELECT uid FROM INOUTCOME WHERE txUidTrans = ? AND DO_TYPE IN ('3', '4')",
+                                    (row["txUidTrans"],))] if row["txUidTrans"] else [uid]
+    fees = _rows(con, "SELECT uid FROM INOUTCOME WHERE txUidFee = ? AND DO_TYPE = '1' AND IS_DEL = 0",
+                 (link,)) if link else []
+    now = _now_ms()
+    marks = ",".join("?" for _ in legs)
+    if remove:
+        if fees:
+            con.execute(f"UPDATE INOUTCOME SET IS_DEL = 1, UTIME = ? WHERE uid IN ({','.join('?' for _ in fees)})",
+                        [now, *(f["uid"] for f in fees)])
+        if link:
+            # A transfer without a fee has no link, as the app writes it.
+            con.execute(f"UPDATE INOUTCOME SET txUidFee = '', UTIME = ? WHERE uid IN ({marks})", [now, *legs])
+        return
+    if fees:
+        cols = _amount_columns(con, fees[0]["uid"], fee)
+        if category is not None:
+            cols["ctgUid"] = category
+        _update(con, "INOUTCOME", {**cols, "UTIME": now}, {"uid": fees[0]["uid"]})
+        return
+    if category is None:
+        raise EditError("a fee needs a category")
+    sender = row["assetUid"] if row["DO_TYPE"] == "3" else row["toAssetUid"]
+    account = _find(con, "SELECT currencyUid FROM ASSETS WHERE uid = ?", sender)
+    if not account:
+        raise EditError("unknown account")
+    if not link:
+        link = str(uuid.uuid4())
+        con.execute(f"UPDATE INOUTCOME SET txUidFee = ?, UTIME = ? WHERE uid IN ({marks})", [link, now, *legs])
+    _insert_fee(con, link, row["WDATE"], row["ZDATE"], "", fee, _currency_rate(con, account["currencyUid"]),
+                sender, account["currencyUid"], category, now)
+
+
 def update_transaction(con, uid, changes):
     """Change any of TRANSACTION_FIELDS in one go (type as a DO_TYPE code).
     account is the row's own (assetUid), to_account the other side of a
     transfer (toAssetUid), and only income and expense rows have a category.
     Changing either row of a transfer carries the date, time, note,
     description and accounts over to the other row (the amount: see
-    _transfer_mirror_changes), and a new sending account takes the
-    transfer's fee with it. Returns the other row's uid, or None if the row
+    _transfer_mirror_changes), and the transfer's fee follows its date and
+    sending account. Returns the other row's uid, or None if the row
     isn't part of a transfer."""
     _check_fields(changes, TRANSACTION_FIELDS)
     rows = _rows(con, "SELECT DO_TYPE, WDATE, ZDATE, AMOUNT_ACCOUNT, assetUid, toAssetUid, txUidTrans, txUidFee "
@@ -375,12 +431,16 @@ def update_transaction(con, uid, changes):
                                else (None, {}))
     updates = [(uid, cols), (mirror_uid, mirror_cols)]
     sender = cols.get("assetUid") if do_type == "3" else cols.get("toAssetUid") if do_type == "4" else None
-    if sender and row["txUidFee"]:
-        # The fee is an expense on the sending account, so it moves with it.
-        for fee in _rows(con, "SELECT uid, AMOUNT_ACCOUNT FROM INOUTCOME WHERE txUidFee = ? AND DO_TYPE = '1'",
-                         (row["txUidFee"],)):
-            updates.append((fee["uid"], {"assetUid": sender,
-                                         **_amount_columns(con, fee["uid"], fee["AMOUNT_ACCOUNT"], sender)}))
+    if row["txUidFee"] and (sender or "ZDATE" in cols):
+        # The fee is an expense on the sending account a millisecond after
+        # the transfer, so it moves with both.
+        for fee in _rows(con, "SELECT uid, AMOUNT_ACCOUNT FROM INOUTCOME "
+                              "WHERE txUidFee = ? AND DO_TYPE = '1' AND IFNULL(IS_DEL, 0) = 0", (row["txUidFee"],)):
+            fee_cols = {"assetUid": sender, **_amount_columns(con, fee["uid"], fee["AMOUNT_ACCOUNT"], sender)
+                        } if sender else {}
+            if "ZDATE" in cols:
+                fee_cols.update(WDATE=cols["WDATE"], ZDATE=str(int(cols["ZDATE"]) + 1))
+            updates.append((fee["uid"], fee_cols))
     now = _now_ms()
     for u, c in updates:
         if u and c:

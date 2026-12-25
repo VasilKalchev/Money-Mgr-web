@@ -27,6 +27,8 @@ Notable changes to Money Mgr web. The format follows
 - A transfer's accounts can be changed, in the app, the editor and the API
   (`account` and the new `to_account` on `PATCH /transactions/{uid}`).
   Both rows follow, and a fee moves with the sending account.
+- The app edits a transfer's fee: add one, change its amount or type, or
+  turn Fees off to remove it. A fee now also follows its transfer's date.
 - Invalid API tokens are throttled: after 20 from one address within 15
   minutes, API calls from it get 429 with `Retry-After` until the window
   passes. They count apart from failed logins.

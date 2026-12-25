@@ -1186,11 +1186,12 @@ async function openForm(kind, args) {
         : t.amount === null ? '' : t.amount.toFixed(currency(t.currency).decimals);
       Object.assign(F, { type: t.type, date: t.date, time: t.time, account: t.account || '', to_account: t.to_account || '',
         category: t.category, amount, cur: other ? t.entered_currency : null, note: t.note, description: t.description,
-        loading: false });
+        feeOn: t.fee !== null, fee: t.fee === null ? '' : String(t.fee), fee_category: t.fee_category, loading: false });
       // A transfer's receiving leg edits as the transfer it belongs to.
       if (t.type === '4') {
         Object.assign(F, { type: '3', account: t.to_account || '', to_account: t.account || '', mirror: true });
       }
+      if (F.feeOn) finishAmount('fee');
       F.orig = { ...F };
       renderForm();
     } catch (e) {
@@ -1290,7 +1291,7 @@ function renderForm() {
           field('To', accountName(F.to_account), { panel: 'to_account' })]
         : field('Account', accountName(F.account), { panel: 'account' })}
       ${!transfer && !adjustment && field('Category', categoryLabel(F.category), { panel: 'category' })}
-      ${field('Amount', amountText, { panel: 'amount', extra: transfer && F.mode === 'add'
+      ${field('Amount', amountText, { panel: 'amount', extra: transfer
         && h`<button type="button" class="feebtn ${F.feeOn ? 'on' : ''}" data-act="fee-toggle">Fees</button>` })}
       ${transfer && F.feeOn && [
         field('Fee', F.panel === 'fee' ? `${currency(formCurrency()).symbol} ${F.fee}`
@@ -1419,6 +1420,13 @@ function changes() {
     if (F.to_account !== o.to_account) out[to] = F.to_account;
   }
   if ('category' in data && (data.category !== o.category || out.type)) out.category = data.category;
+  if (t === '3') {
+    // 0 removes the fee.
+    const fee = f => (f.feeOn && evalAmount(f.fee) > 0 ? evalAmount(f.fee) : 0);
+    if (Math.abs(fee(F) - fee(o)) > 1e-9 || (fee(F) && F.fee_category !== o.fee_category)) {
+      Object.assign(out, { fee: fee(F), fee_category: F.fee_category });
+    }
+  }
   if (Math.abs(evalAmount(F.amount) - evalAmount(o.amount)) > 1e-9 || F.cur !== o.cur) {
     Object.assign(out, amountFields());
     // Back to the account's own currency: what was entered goes with it.
@@ -1431,15 +1439,19 @@ async function save(again) {
   if (PADS[F.panel]) finishAmount(F.panel);
   const t = F.type;
   const fee = t === '3' && F.feeOn && evalAmount(F.fee) > 0;
+  // Only turning Fees off removes a fee: a typed or cleared one that comes to
+  // nothing is asked for again.
+  const badFee = t === '3' && F.feeOn && !fee && (F.mode === 'add' ? F.fee !== ''
+    : F.fee !== F.orig.fee);
   const missing = !F.account ? (t === '3' ? 'From' : 'Account')
     : t === '3' && !F.to_account ? 'To'
       : (t === '0' || t === '1') && !F.category ? 'Category'
         : !(evalAmount(F.amount) > 0) ? 'Amount'
-          : fee && !F.fee_category ? 'Fee type' : null;
+          : badFee ? 'Fee' : fee && !F.fee_category ? 'Fee type' : null;
   if (missing) {
     toast(`Fill in ${missing}.`);
     setPanel({ From: 'account', Account: 'account', To: 'to_account', Category: 'category', Amount: 'amount',
-      'Fee type': 'fee_category' }[missing]);
+      Fee: 'fee', 'Fee type': 'fee_category' }[missing]);
     return;
   }
   if (t === '3' && F.account === F.to_account) {
