@@ -264,7 +264,7 @@
       </span>
       <input type="text" inputmode="numeric" name="date" id="add-date" placeholder="YYYY-MM-DD" pattern="\d{4}-\d{2}-\d{2}" title="YYYY-MM-DD" style="width:100px;" required>
       <input type="text" inputmode="numeric" name="time" id="add-time" placeholder="HH:MM:SS" pattern="\d{2}:\d{2}(:\d{2})?" title="HH:MM:SS" style="width:84px;" required>
-      <input type="number" step="0.01" min="0.01" name="amount" id="add-amount" placeholder="Amount" style="width:110px;" required>
+      <input type="text" inputmode="decimal" name="amount" id="add-amount" placeholder="Amount" autocomplete="off" style="width:110px;" required>
       <input type="text" name="note" id="add-note" placeholder="Note" list="note-suggestions">
       <input type="text" name="description" id="add-desc" placeholder="Description" list="desc-suggestions">
       <button type="submit" class="btn-primary">Add</button>
@@ -353,7 +353,7 @@
                onchange="patchField('/api/transactions/{{ r.uid }}', 'ZDATA', this.value, this); stopEditDesc(this)">
       </td>
       <td class="amount" data-col="amount" title="AMOUNT_ACCOUNT (raw)={{ r.AMOUNT_ACCOUNT }}, in the account's own currency (assetUid &rarr; ASSETS.currencyUid)">
-        <input type="text" inputmode="decimal" value="{{ r.AMOUNT_ACCOUNT | amt }}" data-orig="{{ r.AMOUNT_ACCOUNT }}"
+        <input type="text" inputmode="decimal" value="{{ r.AMOUNT_ACCOUNT | amt }}" data-orig="{{ r.AMOUNT_ACCOUNT }}" data-decimals="{{ r.account_decimals }}"
                class="amount-input {{ 'income' if r.DO_TYPE in ('0','7') else ('expense' if r.DO_TYPE in ('1','8') else '') }}"
                onchange="patchAmount('/api/transactions/{{ r.uid }}', this)">
         {{ r.account_currency_iso }}
@@ -417,14 +417,23 @@ function changePageSize(size) {
 }
 
 function patchAmount(url, el) {
-  const numeric = el.value.replace(/,/g, '').trim();
+  const { orig, decimals } = el.dataset;
+  const n = parseAmount(el.value, LOCALE, decimals);
+  if (n === null || n <= 0) {
+    alert(n === null ? amountHint(el.value, LOCALE, decimals) : 'The amount must be more than 0.');
+    const staged = getPending().find(p => p.url === url && p.field === 'AMOUNT_ACCOUNT');
+    showAmount(el, staged ? staged.value : orig);
+    return;
+  }
   const row = el.closest('tr');
+  // Back to what the cell showed at first is no change, also when the stored
+  // amount has more decimals than that.
+  const unchanged = formatAmount(n, LOCALE, decimals) === formatAmount(orig, LOCALE, decimals);
   stageChange({
-    url, field: 'AMOUNT_ACCOUNT', value: numeric, el,
-    label: row ? row.dataset.label : '', oldValue: el.dataset.orig,
+    url, field: 'AMOUNT_ACCOUNT', value: unchanged ? orig : String(n), el,
+    label: row ? row.dataset.label : '', oldValue: orig,
   });
-  const n = parseFloat(numeric);
-  if (!isNaN(n)) el.value = n.toLocaleString(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  showAmount(el, n);
 }
 
 // Native <input type=date>/<input type=time> render their displayed text in
@@ -1160,6 +1169,12 @@ async function submitAddTx(e) {
   const type = addType.value;
   const isAdj = type === '7' || type === '8';
   const isTransfer = type === '3';
+  const amountText = document.getElementById('add-amount').value;
+  const amount = parseAmount(amountText, LOCALE);
+  if (amount === null || amount <= 0) {
+    alert(amount === null ? amountHint(amountText, LOCALE) : 'The amount must be more than 0.');
+    return false;
+  }
   const payload = {
     type,
     account: document.getElementById('add-account').value,
@@ -1167,12 +1182,12 @@ async function submitAddTx(e) {
     category: (isAdj || isTransfer) ? '' : addSub.value,
     date: document.getElementById('add-date').value,
     time: document.getElementById('add-time').value,
-    amount: document.getElementById('add-amount').value,
+    amount,
     note: document.getElementById('add-note').value,
     description: document.getElementById('add-desc').value,
   };
-  if (!payload.account || !payload.date || !payload.amount) {
-    alert('Account, date and amount are required.');
+  if (!payload.account || !payload.date) {
+    alert('Account and date are required.');
     return false;
   }
   if (isTransfer && (!payload.to_account || payload.to_account === payload.account)) {

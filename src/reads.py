@@ -469,6 +469,7 @@ _TX_SELECT = f"""
            datetime(CAST(i.UTIME AS INTEGER) / 1000, 'unixepoch', 'localtime') AS updated_str,
            i.currencyUid AS currency_uid, cu.ISO AS currency_iso,
            a.currencyUid AS account_currency_uid, acu.ISO AS account_currency_iso,
+           acu.DECIMAL_POINT AS account_decimals,
            a.uid AS account_uid, a.NIC_NAME AS account_name,
            ta.uid AS to_account_uid, ta.NIC_NAME AS to_account_name
     FROM INOUTCOME i

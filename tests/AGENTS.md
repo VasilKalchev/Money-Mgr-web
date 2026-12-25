@@ -26,6 +26,8 @@ Add a test next to the code you change:
 - `test_openapi.py`: `docs/openapi.yaml` lists exactly the `/api/v1/`
   routes and real responses fit its schemas
 - `test_pwa.py`: manifest, service worker
+- `test_frontend.py`: the pages' own JavaScript, run in Node by
+  `run_page.js` on a stand-in for the browser (skipped without `node`)
 
 ## Ad-hoc checks against real data
 

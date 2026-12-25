@@ -327,6 +327,7 @@
   </div>
 </div>
 
+<script src="/static/amounts.js?v={{ app_version }}"></script>
 <script>
 // LOCALE comes from Settings; an empty value means "Auto" (follow the
 // browser's own locale). Declared first since other code below uses it.
@@ -549,12 +550,15 @@ function escapeHtml(s) {
 function openSaveDialog() {
   const pending = getPending();
   const body = document.getElementById('save-dialog-body');
+  // Amounts in the format they were typed in, with every decimal they have.
+  const shown = (p, v) => (v === undefined || v === null ? ''
+    : p.field === 'AMOUNT_ACCOUNT' && v !== '' && !isNaN(v) ? formatAmount(v, LOCALE, 2, { maximumFractionDigits: 6 }) : v);
   body.innerHTML = pending.map(p => `
     <tr>
       <td>${escapeHtml(p.label)}</td>
       <td>${escapeHtml(p.fieldLabel)}</td>
-      <td class="muted">${escapeHtml(p.oldValue === undefined || p.oldValue === null ? '' : p.oldValue)}</td>
-      <td>${escapeHtml(p.value === undefined || p.value === null ? '' : p.value)}</td>
+      <td class="muted">${escapeHtml(shown(p, p.oldValue))}</td>
+      <td>${escapeHtml(shown(p, p.value))}</td>
     </tr>`).join('');
   document.getElementById('save-dialog-count').textContent = pending.length;
   document.getElementById('save-dialog-overlay').style.display = 'flex';
@@ -617,6 +621,12 @@ function findElementForKey(url, field) {
   return null;
 }
 
+// Put a raw amount in an amount cell, in the page's number format.
+function showAmount(el, raw) {
+  const n = parseFloat(raw);
+  el.value = isNaN(n) ? '' : formatAmount(n, LOCALE, el.dataset.decimals);
+}
+
 function reapplyPending() {
   const pending = getPending();
   pending.forEach(p => {
@@ -653,8 +663,7 @@ function reapplyPending() {
     const el = findElementForKey(p.url, p.field);
     if (!el) return;
     if (p.field === 'AMOUNT_ACCOUNT') {
-      const n = parseFloat(p.value);
-      el.value = isNaN(n) ? p.value : n.toLocaleString(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      showAmount(el, p.value);
     } else if ('value' in el) {
       el.value = p.value;
     }
@@ -677,10 +686,7 @@ document.querySelectorAll('td input, td select').forEach(el => {
     el.dataset.orig = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value;
   }
 });
-document.querySelectorAll('input.amount-input').forEach(el => {
-  const raw = parseFloat(el.dataset.orig);
-  if (!isNaN(raw)) el.value = raw.toLocaleString(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-});
+document.querySelectorAll('input.amount-input').forEach(el => showAmount(el, el.dataset.orig));
 reapplyPending();
 
 // Generic drag-and-drop row reordering, scoped to a "group" (e.g. an account

@@ -37,6 +37,10 @@ Notable changes to Money Mgr web. The format follows
 
 ### Fixed
 
+- The editor read a typed amount as if every number format had a decimal
+  point: with a decimal comma (German, Bulgarian, French, Swedish) 12,75
+  was saved as 1275. It now reads amounts in the format it shows them in,
+  the add form too, and refuses one that isn't clear.
 - Sync no longer deletes transactions, categories or accounts that are
   missing from the app's backup. The app never removes these rows (it
   marks them deleted), so a missing row is one the app never got, for
