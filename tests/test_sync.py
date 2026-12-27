@@ -4,6 +4,7 @@ import io
 import os
 import re
 import shutil
+import sqlite3
 import threading
 
 import pytest
@@ -726,3 +727,118 @@ def test_a_damaged_base_makes_the_merge_ask_about_everything(client, store, expo
     add_tx(app, "app1")
     assert upload(client, app).location.endswith("/sync")
     assert dbsync.review(store)["two_way"]
+
+
+# -- a merge that comes out bad ---------------------------------------------------
+
+def fail_to_write(monkeypatch):
+    def write(self, res, out_path):
+        with open(out_path, "wb") as f:
+            f.write(b"half a database")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(merge.Plan, "write", write)
+    return "Couldn't build the merged database (disk I/O error)"
+
+
+def fail_the_integrity_check(monkeypatch):
+    written = []
+    real_write, real_connect = merge.Plan.write, dbstore.connect
+
+    def write(self, res, out_path):
+        real_write(self, res, out_path)
+        written.append(out_path)
+
+    class Damaged:
+        def execute(self, sql):
+            assert sql == "PRAGMA integrity_check"
+            return self
+
+        def fetchone(self):
+            return ["row 1 missing from index"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(merge.Plan, "write", write)
+    monkeypatch.setattr(dbstore, "connect", lambda path, *a, **kw:
+                        Damaged() if path in written else real_connect(path, *a, **kw))
+    return "failed its integrity check (row 1 missing from index)"
+
+
+@pytest.mark.parametrize("breakage", [fail_to_write, fail_the_integrity_check])
+def test_a_bad_merged_database_changes_nothing(client, store, export, monkeypatch, breakage):
+    patch(client, "t1", "ZCONTENT", "edited here")
+    app = export()
+    add_tx(app, "app1", note="from the app")
+    upload(client, app)
+    _, fp, _ = review_form(client)
+
+    def state():
+        return ([dbstore.file_md5(p) for p in (store.db_path, store.base_path, store.incoming_path)],
+                store.db_info(), store.load_pending(), store.latest_backup(), sorted(os.listdir(store.db_dir)))
+
+    before = state()
+    flashes(client)
+    with monkeypatch.context() as m:
+        message = breakage(m)
+        assert apply(client, fp).status_code == 302
+        said = flashes(client)
+    assert message in said and "Nothing was changed" in said
+    assert state() == before
+
+    accept(client)  # the pending sync is still usable once the trouble is gone
+    assert local(store, "app1")["ZCONTENT"] == "from the app"
+    assert local(store, "t1")["ZCONTENT"] == "edited here"
+
+
+# -- what the review page says about broken references ----------------------------
+
+def here(store, sql):
+    execute(store.db_path, sql)
+
+
+@pytest.mark.parametrize("in_app, changed_here, text", [
+    (["UPDATE ASSETS SET currencyUid = 'cur-eur'", "DELETE FROM CURRENCY WHERE uid = 'cur-usd'"],
+     ["UPDATE ASSETS SET currencyUid = 'cur-usd' WHERE uid = 'a1'"],
+     "uses the currency “USD”, which was deleted in the app"),
+    (["DELETE FROM CURRENCY WHERE uid = 'cur-usd'", "UPDATE ASSETS SET currencyUid = 'cur-eur'"],
+     ["UPDATE INOUTCOME SET currencyUid = 'cur-usd' WHERE uid = 't1'"],
+     "A transaction added here uses the currency “USD”"),
+    (["INSERT INTO ASSETGROUP (ACC_GROUP_NAME, ORDERSEQ, TYPE, uid) VALUES ('Banks', 2, 11, 'g2')",
+      "UPDATE ASSETS SET groupUid = 'g2'", "DELETE FROM ASSETGROUP WHERE uid = 'g1'"],
+     ["INSERT INTO ASSETS (NIC_NAME, ORDERSEQ, ZDATA, uid, currencyUid, groupUid)"
+      " VALUES ('Jar', 3, '0', 'a3', 'cur-eur', 'g1')"],
+     "uses the account group “Cash”, which was deleted in the app"),
+    (["INSERT INTO ZCATEGORY (C_IS_DEL, NAME, ORDERSEQ, TYPE, STATUS, uid, pUid)"
+      " VALUES (0, 'Cinema', 4, 1, 2, 'c-cinema', 'c-fun')"],
+     ["DELETE FROM ZCATEGORY WHERE uid = 'c-fun'"],
+     "belongs to a parent category that was deleted here"),
+])
+def test_review_explains_a_broken_reference(client, store, export, in_app, changed_here, text):
+    for sql in changed_here:
+        here(store, sql)
+    app = export()
+    for sql in in_app:
+        execute(app, sql)
+    upload(client, app)
+    assert text in client.get("/sync").get_data(as_text=True)
+
+
+# -- a table that has to be compared whole ----------------------------------------
+
+@pytest.mark.parametrize("choice, kept, dropped", [("local", "mine", "app1"), ("remote", "app1", "mine")])
+def test_blank_uid_turns_the_transactions_into_one_choice(client, store, export, choice, kept, dropped):
+    here(store, "UPDATE INOUTCOME SET uid = '' WHERE uid = 't2'")
+    add_tx(store.db_path, "mine")
+    app = export()
+    add_tx(app, "app1")
+    upload(client, app)
+    html, fp, ids = review_form(client)
+    assert "All transactions" in html and "Take the app&#39;s table" in html
+    (conflict,) = ids
+    apply(client, fp)  # undecided: nothing happens
+    assert local(store, "app1") is None and store.load_pending()
+    apply(client, fp, **{conflict: choice})
+    assert not store.load_pending()
+    assert local(store, kept) and local(store, dropped) is None

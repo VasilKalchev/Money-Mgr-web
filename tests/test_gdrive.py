@@ -317,3 +317,97 @@ def test_file_meta(connected, monkeypatch):
     assert gdrive.file_meta(connected, "f1")["md5Checksum"] == hashlib.md5(b"abc").hexdigest()
     with pytest.raises(GDriveError, match="404"):
         gdrive.file_meta(connected, "nope")
+
+
+# -- the sign-in routes -----------------------------------------------------------
+
+@pytest.fixture
+def google(client, monkeypatch):
+    """Records what the routes send to Google instead of sending it."""
+    asked = []
+    monkeypatch.setattr(gdrive, "exchange_code", lambda store, code, uri: asked.append((code, uri)))
+    monkeypatch.setattr(gdrive, "check_connection", lambda store: 1)
+    return asked
+
+
+def start_sign_in(client):
+    with client.session_transaction() as s:
+        s.update(gdrive_state="expected", gdrive_redirect_uri="http://localhost/cb")
+
+
+def callback(client, query):
+    return client.get(f"/setup/gdrive/callback?{query}")
+
+
+def paste(client, text):
+    return client.post("/setup/gdrive/paste", data={"redirect_url": text, "csrf_token": "t"})
+
+
+def flashed(client):
+    with client.session_transaction() as s:
+        return " ".join(m for _, m in s.pop("_flashes", []))
+
+
+def test_connect_makes_a_state_and_sends_it_to_google(client):
+    r = client.post("/setup/gdrive", data={"client_id": "id", "client_secret": "shh", "csrf_token": "t"})
+    with client.session_transaction() as s:
+        state, uri = s["gdrive_state"], s["gdrive_redirect_uri"]
+    q = parse_qs(urlsplit(r.location).query)
+    assert len(state) >= 20 and q["state"] == [state] and q["redirect_uri"] == [uri]
+
+
+@pytest.mark.parametrize("send", [
+    lambda c: callback(c, "code=C&state=expected"),
+    lambda c: paste(c, "http://localhost:5732/setup/gdrive/callback?state=expected&code=C"),
+    lambda c: paste(c, "C"),  # a bare code, from the CSRF-protected form
+])
+def test_sign_in_started_here_finishes_once(client, google, send):
+    start_sign_in(client)
+    assert send(client).location.endswith("/settings")
+    assert "Connected to Google Drive" in flashed(client)
+    assert google == [("C", "http://localhost/cb")]
+    send(client)  # the state is used up
+    assert len(google) == 1
+
+
+@pytest.mark.parametrize("send", [
+    lambda c: callback(c, "code=C&state=theirs"),
+    lambda c: callback(c, "code=C"),
+    lambda c: callback(c, "code=C&state="),
+    lambda c: paste(c, "http://localhost:5732/setup/gdrive/callback?state=theirs&code=C"),
+])
+def test_sign_in_with_a_wrong_or_missing_state_is_refused(client, google, send):
+    start_sign_in(client)
+    assert send(client).location.endswith("/setup/gdrive")
+    assert "didn't match" in flashed(client) and google == []
+
+
+@pytest.mark.parametrize("send", [
+    lambda c: callback(c, "code=C&state=expected"),
+    lambda c: callback(c, "code=C"),
+    lambda c: paste(c, "C"),
+])
+def test_sign_in_nobody_started_is_refused(client, google, send):
+    assert send(client).location.endswith("/setup/gdrive")
+    assert "didn't match" in flashed(client) and google == []
+
+
+@pytest.mark.parametrize("send", [
+    lambda c: callback(c, "error=access_denied&state=expected"),
+    lambda c: paste(c, "http://localhost:5732/setup/gdrive/callback?error=access_denied"),
+])
+def test_refused_consent_is_reported(client, google, send):
+    start_sign_in(client)
+    assert send(client).location.endswith("/setup/gdrive")
+    assert "access_denied" in flashed(client) and google == []
+
+
+def test_failed_code_exchange_is_reported(client, monkeypatch):
+    def refuse(store, code, uri):
+        raise GDriveError("Google said no")
+
+    monkeypatch.setattr(gdrive, "exchange_code", refuse)
+    start_sign_in(client)
+    assert callback(client, "code=C&state=expected").location.endswith("/setup/gdrive")
+    assert "Google said no" in flashed(client)
+    assert not gdrive.is_connected(dbstore.store_for("alice"))

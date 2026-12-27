@@ -16,11 +16,12 @@ Add a test next to the code you change:
 - `test_reads.py`: `reads.py`, on a plain connection without Flask
 - `test_app.py`: the app at `/` and its `/api/app/` routes
 - `test_edits.py`: the pages' write routes and `edits.py`, upload
-- `test_gdrive.py`: OAuth and Drive I/O, `requests` faked
+- `test_gdrive.py`: OAuth, its sign-in routes and Drive I/O, Google faked
 - `test_merge.py`: the merge engine
 - `test_sync.py`: sync flows and routes, against the in-memory Drive in
   `fakedrive.py`
-- `test_security.py`: auth, CSRF, proxy trust
+- `test_security.py`: auth, CSRF, proxy trust, sessions, user management,
+  one user's data kept from another
 - `test_api.py`: `/api/v1/` and API tokens (the `api` fixture is a
   cookie-less client with a read-write token)
 - `test_openapi.py`: `docs/openapi.yaml` lists exactly the `/api/v1/`

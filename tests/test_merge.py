@@ -244,6 +244,69 @@ def test_unkeyed_table_taken_whole_from_the_app(dbs):
     assert c.kind == "table"
 
 
+# -- a key column with a blank or repeated value ----------------------------------
+
+def blank_uid(dbs):
+    """One legacy row without a uid, the same in all three."""
+    for path in (dbs.base, dbs.local, dbs.remote):
+        execute(path, "UPDATE INOUTCOME SET uid = '' WHERE uid = 't2'")
+
+
+def repeated_uid(dbs):
+    for path in (dbs.base, dbs.local, dbs.remote):
+        execute(path, "DROP INDEX UNIQUE_IDX_INOUTCOME_UID")
+        execute(path, "UPDATE INOUTCOME SET uid = 't1' WHERE uid = 't2'")
+
+
+def notes(path):
+    return sorted(r["ZCONTENT"] for r in query(path, "SELECT ZCONTENT FROM INOUTCOME"))
+
+
+@pytest.mark.parametrize("damage", [blank_uid, repeated_uid])
+def test_bad_key_keeps_the_only_side_that_changed(dbs, damage):
+    damage(dbs)
+    add_tx(dbs.local, "here", note="added here")
+    p = dbs.plan()
+    assert not p.local.tables[merge.TX].keyed
+    assert not p.needs_review() and merge.TX not in p.replace
+    assert notes(dbs.merged(p)) == notes(dbs.local)
+
+
+@pytest.mark.parametrize("damage", [blank_uid, repeated_uid])
+def test_bad_key_takes_the_apps_table_when_only_it_changed(dbs, damage):
+    damage(dbs)
+    add_tx(dbs.remote, "app", note="from the app")
+    p = dbs.plan()
+    res = p.resolve({})
+    assert not p.needs_review() and p.matches_remote(res) and not p.problems(res)
+    assert notes(dbs.merged(p)) == notes(dbs.remote)
+
+
+@pytest.mark.parametrize("damage", [blank_uid, repeated_uid])
+@pytest.mark.parametrize("choice", ["local", "remote"])
+def test_bad_key_with_both_sides_changed_is_one_conflict(dbs, damage, choice):
+    damage(dbs)
+    add_tx(dbs.local, "here", note="added here")
+    add_tx(dbs.remote, "app", note="from the app")
+    execute(dbs.local, "UPDATE ASSETS SET NIC_NAME = 'Purse' WHERE uid = 'a1'")
+    p = dbs.plan()
+    (c,) = p.conflicts
+    assert (c.table, c.kind) == (merge.TX, "table")
+    assert p.resolve({}).unresolved == [c]
+    assert not p.duplicates  # the rows can't be matched up, so none are offered
+    out = dbs.merged(p, {c.id: choice})
+    assert notes(out) == notes(getattr(dbs, choice))
+    # the other tables still merge row by row
+    assert query(out, "SELECT NIC_NAME FROM ASSETS WHERE uid = 'a1'")[0]["NIC_NAME"] == "Purse"
+
+
+def test_bad_key_without_a_base_asks(dbs):
+    blank_uid(dbs)
+    add_tx(dbs.remote, "app", note="from the app")
+    (c,) = dbs.plan(base=False).conflicts
+    assert c.kind == "table"
+
+
 # -- duplicates -----------------------------------------------------------------
 
 def test_same_purchase_entered_on_both_sides_is_a_duplicate(dbs):

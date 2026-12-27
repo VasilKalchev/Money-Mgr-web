@@ -1,10 +1,12 @@
 """Auth, CSRF, proxy trust and the unsupported-schema guard."""
 import ipaddress
+import shutil
 
 import pytest
 
 import app as appmod
 import dbstore
+import mmbak
 import users
 
 
@@ -242,3 +244,258 @@ def test_version_falls_back_to_pyproject_for_a_local_run(monkeypatch):
     assert appmod._app_version().endswith("-dev")
     monkeypatch.setenv("MMW_VERSION", "v2.3.4")
     assert appmod._app_version() == "v2.3.4"
+
+
+# -- user management is for admins only -------------------------------------------
+
+def logged_in(name):
+    """A client with a session for an existing user."""
+    c = appmod.app.test_client()
+    with c.session_transaction() as s:
+        s.update(user=name, ver=users.get(name)["session_version"], csrf="t")
+    c.csrf = {"X-CSRF-Token": "t"}
+    return c
+
+
+def me(c):
+    """Who the client's session is logged in as, or None."""
+    if c.get("/api/app/meta").status_code == 401:
+        return None
+    with c.session_transaction() as s:
+        return s["user"]
+
+
+def flashed(c):
+    with c.session_transaction() as s:
+        return " ".join(m for _, m in s.pop("_flashes", []))
+
+
+# Every change the two /users routes can make.
+ADMIN_POSTS = [
+    ("/users", {"username": "mallory", "password": "longenough", "admin": "1"}),
+    ("/users/alice/password", {"password": "taken over now"}),
+    ("/users/alice/admin", {"admin": "0"}),
+    ("/users/alice/remove", {}),
+    ("/users/bob/admin", {"admin": "1"}),
+]
+
+
+@pytest.mark.parametrize("path, form", [("/users", None)] + ADMIN_POSTS)
+def test_user_management_is_refused_to_a_non_admin(client, path, form):
+    users.create("bob", "longenough")
+    bob = logged_in("bob")
+    before = users.all_users()
+    r = bob.get(path) if form is None else bob.post(path, data=form, headers=bob.csrf)
+    assert r.status_code == 403
+    assert users.all_users() == before
+
+
+@pytest.mark.parametrize("path, form", ADMIN_POSTS)
+def test_user_management_is_refused_to_a_proxy_user_who_is_not_admin(client, monkeypatch, path, form):
+    monkeypatch.setattr(appmod, "AUTH_HEADER", "X-Remote-User")
+    monkeypatch.setattr(appmod, "TRUSTED_PROXIES", [ipaddress.ip_network("127.0.0.0/8")])
+    users.create("bob", "longenough")
+    c = appmod.app.test_client()
+    with c.session_transaction() as s:
+        s["csrf"] = "t"
+    before = users.all_users()
+    r = c.post(path, data=form, headers={"X-CSRF-Token": "t", "X-Remote-User": "bob"})
+    assert r.status_code == 403
+    assert users.all_users() == before
+
+
+@pytest.mark.parametrize("path, form", ADMIN_POSTS)
+def test_user_management_needs_a_login_and_the_csrf_token(client, path, form):
+    users.create("bob", "longenough")
+    before = users.all_users()
+    assert appmod.app.test_client().post(path, data=form).status_code != 200
+    assert client.post(path, data=form).status_code == 302  # no token: sent back with an error
+    assert users.all_users() == before
+
+
+def test_an_api_token_cannot_manage_users(client):
+    token = users.create_token("alice", "script", write=True)
+    before = users.all_users()["alice"]["password_hash"]
+    c = appmod.app.test_client()
+    c.post("/users/alice/password", data={"password": "taken over now"},
+           headers={"Authorization": f"Bearer {token}"})
+    assert users.get("alice")["password_hash"] == before
+
+
+def test_admin_manages_other_users(client):
+    assert client.get("/users").status_code == 200
+    client.post("/users", data={"username": "Bob", "password": "longenough"}, headers=client.csrf)
+    assert users.get("bob") and not users.get("bob").get("admin")
+    client.post("/users", data={"username": "bob", "password": "longenough"}, headers=client.csrf)
+    assert "already exists" in flashed(client)
+    bob = logged_in("bob")
+
+    client.post("/users/bob/password", data={"password": "a new password"}, headers=client.csrf)
+    assert users.verify("bob", "a new password") and me(bob) is None
+    assert me(client) == "alice"
+
+    client.post("/users/bob/admin", data={"admin": "1"}, headers=client.csrf)
+    assert users.get("bob")["admin"]
+    client.post("/users/bob/admin", data={"admin": "0"}, headers=client.csrf)
+    assert not users.get("bob")["admin"]
+
+    client.post("/users/bob/remove", headers=client.csrf)
+    assert users.get("bob") is None
+
+
+@pytest.mark.parametrize("action, message", [
+    ("admin", "your own admin rights"),
+    ("remove", "can't remove yourself"),
+])
+def test_admin_cannot_demote_or_remove_themselves(client, action, message):
+    users.create("bob", "longenough", admin=True)  # so it isn't the last-admin rule that refuses
+    client.post(f"/users/alice/{action}", data={"admin": "0"}, headers=client.csrf)
+    assert message in flashed(client)
+    assert users.get("alice")["admin"]
+
+
+def test_resetting_your_own_password_keeps_your_session_only(client):
+    other = logged_in("alice")
+    client.post("/users/alice/password", data={"password": "a new password"}, headers=client.csrf)
+    assert me(client) == "alice" and me(other) is None
+
+
+@pytest.mark.parametrize("path", ["/users/nobody/remove", "/users/alice/promote"])
+def test_unknown_user_or_action_is_404(client, path):
+    assert client.post(path, headers=client.csrf).status_code == 404
+
+
+# -- one user never sees or changes another's data --------------------------------
+
+@pytest.fixture
+def bob(client, make_mmbak):
+    """A second user with a database of their own: alice's plus one marked
+    row, and with another note on t1."""
+    users.create("bob", "longenough")
+    store = dbstore.store_for("bob")
+    staged = store.staging_path()
+    shutil.copy(make_mmbak(), staged)
+    mmbak.add_tx(staged, "bob-only", note="bob's secret")
+    mmbak.execute(staged, "UPDATE INOUTCOME SET ZCONTENT = 'bob lunch' WHERE uid = 't1'")
+    store.install_db(staged, "manual", "bob.mmbak")
+    return logged_in("bob")
+
+
+def md5(name):
+    return dbstore.file_md5(dbstore.store_for(name).db_path)
+
+
+def bearer(name):
+    return {"Authorization": f"Bearer {users.create_token(name, 'script', write=True)}"}
+
+
+def test_each_session_reads_its_own_database(client, bob):
+    days = "/api/app/days?from=2024-01-01&to=2024-12-31"
+    # alice, bob, alice again: nothing may stick from the request before
+    for c, own in ((client, False), (bob, True), (client, False)):
+        text = c.get(days).get_data(as_text=True)
+        assert ("bob's secret" in text) is own and ("bob lunch" in text) is own
+        assert ("bob-only" in c.get("/api/transactions/uids").get_data(as_text=True)) is own
+    exported = dbstore.DATA_DIR + "/download.mmbak"
+    with open(exported, "wb") as f:
+        f.write(bob.post("/db/download", headers=bob.csrf).data)
+    assert mmbak.query(exported, "SELECT 1 FROM INOUTCOME WHERE uid = 'bob-only'")
+
+
+def test_each_token_reads_its_own_database(client, bob):
+    api = appmod.app.test_client()
+    alice_auth, bob_auth = bearer("alice"), bearer("bob")
+    for auth, own in ((alice_auth, False), (bob_auth, True), (alice_auth, False)):
+        text = api.get("/api/v1/transactions", headers=auth).get_data(as_text=True)
+        assert ("bob's secret" in text) is own
+        assert api.get("/api/v1/transactions/bob-only", headers=auth).status_code == (200 if own else 404)
+
+
+def test_a_token_wins_over_another_users_session(client, bob):
+    r = client.get("/api/v1/transactions", headers=bearer("bob"))  # alice's cookie, bob's token
+    assert "bob's secret" in r.get_data(as_text=True)
+
+
+def test_writes_stay_in_the_writers_database(client, bob):
+    alice_md5 = md5("alice")
+    api, auth = appmod.app.test_client(), bearer("bob")
+    r = bob.patch("/api/transactions/t1", json={"field": "ZCONTENT", "value": "by session"}, headers=bob.csrf)
+    assert r.status_code == 200
+    assert api.patch("/api/v1/transactions/t2", json={"note": "by token"}, headers=auth).status_code == 200
+    assert api.delete("/api/v1/transactions/t3", headers=auth).status_code == 200
+    assert md5("alice") == alice_md5
+    notes = dict(mmbak.query(dbstore.store_for("bob").db_path, "SELECT uid, ZCONTENT FROM INOUTCOME"))
+    assert (notes["t1"], notes["t2"]) == ("by session", "by token")
+
+    bob_md5 = md5("bob")
+    assert client.delete("/api/v1/transactions/bob-only", headers=bearer("alice")).status_code == 404
+    assert md5("bob") == bob_md5 and md5("alice") == alice_md5
+
+
+def test_each_proxy_user_reads_their_own_database(client, bob, monkeypatch):
+    monkeypatch.setattr(appmod, "AUTH_HEADER", "X-Remote-User")
+    monkeypatch.setattr(appmod, "TRUSTED_PROXIES", [ipaddress.ip_network("127.0.0.0/8")])
+    c = appmod.app.test_client()
+    for name, own in (("alice", False), ("bob", True)):
+        r = c.get("/api/v1/transactions", headers={"X-Remote-User": name})
+        assert r.status_code == 200
+        assert ("bob's secret" in r.get_data(as_text=True)) is own
+
+
+# -- logout, password change, first account ---------------------------------------
+
+def test_logout_ends_this_session(client):
+    assert client.post("/logout", headers=client.csrf).location.endswith("/login")
+    assert client.get("/api/app/meta").status_code == 401
+    with client.session_transaction() as s:
+        assert "user" not in s
+
+
+def test_logout_needs_the_csrf_token(client):
+    client.post("/logout")
+    assert me(client) == "alice"
+
+
+def test_password_change_keeps_this_session_and_ends_the_others(client):
+    other = logged_in("alice")
+    client.post("/account/password", headers=client.csrf,
+                data={"current": "correct horse", "password": "a new password", "password2": "a new password"})
+    assert "Password changed" in flashed(client)
+    assert me(client) == "alice" and me(other) is None
+    assert users.verify("alice", "a new password") and not users.verify("alice", "correct horse")
+
+
+@pytest.mark.parametrize("new, again, message", [
+    ("a new password", "another password", "don't match"),
+    ("short", "short", "at least"),
+])
+def test_refused_password_change_changes_nothing(client, new, again, message):
+    before = users.get("alice")
+    client.post("/account/password", headers=client.csrf,
+                data={"current": "correct horse", "password": new, "password2": again})
+    assert message in flashed(client)
+    assert users.get("alice") == before and me(client) == "alice"
+
+
+def test_login_page_sends_a_logged_in_user_on(client):
+    assert client.get("/login?next=/editor/transactions").location == "/editor/transactions"
+
+
+def test_setup_code_creates_one_admin_and_logs_them_in(data_dir):
+    c = appmod.app.test_client()
+    c.get("/setup/account")
+    with c.session_transaction() as s:
+        token = s["csrf"]
+    form = {"csrf_token": token, "username": "Boss", "password": "longenough", "password2": "longenough",
+            "setup_code": users.setup_code()}
+
+    c.post("/setup/account", data={**form, "password2": "different1"})
+    assert not users.has_users()
+
+    assert c.post("/setup/account", data=form).status_code == 302
+    assert list(users.all_users()) == ["boss"] and users.get("boss")["admin"]
+    assert "setup_code" not in dbstore.load_app_config()
+    with c.session_transaction() as s:
+        assert s["user"] == "boss" and s["ver"] == users.get("boss")["session_version"]
+    # the page is closed once an account exists
+    assert c.get("/setup/account").location.endswith("/login")
