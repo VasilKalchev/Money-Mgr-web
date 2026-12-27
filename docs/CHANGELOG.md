@@ -45,6 +45,20 @@ Notable changes to Money Mgr web. The format follows
 
 ### Fixed
 
+- The app can be used with a keyboard: rows, form fields and pickers take
+  the focus, Enter or Space opens them, and the amount pad takes typed
+  digits. Dialogs close with Escape or Back.
+- The editor's subcategory pickers and filter menus were broken on a page
+  with transactions (`escapeHtml` was used before it was defined).
+- A change the server refused stopped every later Save in the editor. The
+  others are now saved, and the refused one can be removed.
+- The editor no longer reloads in the middle of a save or of typing.
+- A form typed into the app survives being logged out.
+- A sync seen while a form was open now shows up once it's closed.
+- A trailing `+` or `-` in the amount pad cleared the amount.
+- Tapping quickly through days or tabs could show the wrong day or screen.
+- Darker button colours and lighter grey text, for contrast.
+
 - Moving a transaction to an account in another currency kept the number
   (100 EUR became 100 USD). The amount is now converted with the rates.
 - A date such as `2024-1-5` sent to the API was stored as written and broke

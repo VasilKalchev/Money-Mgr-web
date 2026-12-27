@@ -33,13 +33,13 @@
         {{ 'style="opacity:.55"' if a.account_flags in (1, '1') }}>
       <td data-col="name" title="NIC_NAME">
         <input type="text" value="{{ a.NIC_NAME }}"
-               onchange="patchField('/api/accounts/{{ a.uid }}', 'NIC_NAME', this.value, this)">
+               onchange="patchField('/api/accounts/{{ a.uid|urlencode }}', 'NIC_NAME', this.value, this)">
       </td>
       <td data-col="currency" title="currencyUid">{{ a.ISO }}</td>
       <td class="amount" data-col="txcount" title="COUNT(INOUTCOME) where assetUid=uid and IS_DEL=0"><span class="js-num" data-raw="{{ a.tx_count }}">{{ a.tx_count | num }}</span></td>
       <td class="amount" data-col="balance" title="Derived: signed SUM(AMOUNT_ACCOUNT) over non-deleted rows, in the account's own currency"><span class="js-amt" data-raw="{{ a.balance if a.balance is not none else 0 }}">{{ a.balance | amt if a.balance is not none else '0.00' }}</span></td>
       <td data-col="flags" title="ZDATA (raw)={{ a.account_flags }}">
-        <select onchange="patchField('/api/accounts/{{ a.uid }}', 'ZDATA', this.value, this)">
+        <select onchange="patchField('/api/accounts/{{ a.uid|urlencode }}', 'ZDATA', this.value, this)">
           {% for v, lbl in [('0','0 - normal'), ('1','1 - soft-deleted'), ('2','2 - unknown'), ('3','3 - hidden in UI')] %}
           <option value="{{ v }}" {{ 'selected' if a.account_flags|string == v }}>{{ lbl }}</option>
           {% endfor %}

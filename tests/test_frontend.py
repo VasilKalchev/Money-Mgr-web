@@ -387,3 +387,26 @@ def test_a_form_left_while_saving_leaves_the_next_one_alone(client):
         answer();
         await first;
         return { left, amount: F.amount, saved: !!F.saved };""") == {"left": 0, "amount": "7", "saved": False}
+
+
+def test_a_trailing_operator_doesnt_clear_the_amount(client):
+    assert run_app(client, "return [evalAmount('120+'), evalAmount('5-2-'), Number.isNaN(evalAmount('-'))];") \
+        == [120, 3, True]
+
+
+def test_a_form_is_kept_through_a_logout_for_the_same_user_only(client):
+    got = run_app(client, """
+        location.hash = '#/add';
+        F = { mode: 'add', hash: '#/add', blank: true, amount: '12', category: '', note: '', description: '',
+              to_account: '', fee: '' };
+        keepForm();
+        const mine = keptForm();
+        keepForm();
+        CFG.user = 'bob';
+        return [mine.amount, keptForm()];""")
+    assert got == ["12", None]
+
+
+def test_the_editor_defines_what_it_calls_while_loading_first(client):
+    page = client.get("/editor/transactions").get_data(as_text=True)
+    assert page.index("function escapeHtml(") < page.index("populateSubSelect(subSelect,")

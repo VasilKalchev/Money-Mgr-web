@@ -6,14 +6,17 @@
   --line: #363b47;
   --text: #f3f5f8;
   --secondary: #a3a9b5;
-  --muted: #7b8190;
+  --muted: #9096a6;
   --tab-off: #7e8594;
-  --nav-off: #727887;
+  --nav-off: #8a90a0;
   --income: #45aee8;
   --expense: #f2704f;
   --sat: #4fb0e6;
   --sun: #f37c64;
   --accent: #ec4d61;
+  /* Behind white text, which needs a darker one than text on the page does. */
+  --accent-fill: #d23a4f;
+  --income-fill: #1f75ab;
   --highlight: #55202d;
   --dark: #15181e;
   --panel-head: #39404e;
@@ -30,6 +33,8 @@ body {
   overscroll-behavior: none;
 }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+[role="button"] { cursor: pointer; }
+:is(button, [role="button"]):focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
 input, textarea { font: inherit; color: inherit; }
 svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.7;
   stroke-linecap: round; stroke-linejoin: round; display: block; }
@@ -242,8 +247,8 @@ svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-widt
 .desc-block textarea::placeholder { color: var(--muted); }
 .actions { display: flex; gap: 8px; padding: 18px 15px; }
 .actions button { height: 44px; border-radius: 8px; font-size: 15px; border: 1.5px solid #8b93a2; }
-.actions .save { flex: 1; background: var(--accent); border-color: var(--accent); color: #fff; }
-.form-t0 .actions .save { background: var(--income); border-color: var(--income); }
+.actions .save { flex: 1; background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
+.form-t0 .actions .save { background: var(--income-fill); border-color: var(--income-fill); }
 .form-t3 .actions .save { background: #e8ecf2; border-color: #e8ecf2; color: #111; }
 .actions .cont { width: 88px; }
 .actions .half { flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; }
@@ -272,8 +277,8 @@ svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-widt
 .pad button { height: 58px; font-size: 21px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line);
   display: grid; place-items: center; }
 .pad button:nth-child(4n) { border-right: 0; }
-.pad button.done { background: var(--accent); color: #fff; font-size: 17px; font-weight: 500; }
-.form-t0 .pad button.done { background: var(--income); }
+.pad button.done { background: var(--accent-fill); color: #fff; font-size: 17px; font-weight: 500; }
+.form-t0 .pad button.done { background: var(--income-fill); }
 .form-t3 .pad button.done { background: #e8ecf2; color: #111; }
 .pad button.blank { background: var(--page); cursor: default; }
 .pad svg { width: 25px; height: 25px; }

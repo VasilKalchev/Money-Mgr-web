@@ -104,6 +104,10 @@ const mainMoney = v => money(v, META.main_currency);
 const mainNum = v => num(v, currency(META.main_currency).decimals);
 const accountBy = uid => META.accounts.find(a => a.uid === uid);
 
+// What makes a tappable element that isn't a <button> reachable by keyboard
+// (see the keydown handler).
+const TAP = raw('role="button" tabindex="0"');
+
 let toastTimer;
 function toast(message) {
   const el = $('#toast');
@@ -119,7 +123,9 @@ function toast(message) {
 function dialog(title, fields, ok = 'Save', note = '') {
   return new Promise(resolve => {
     const el = $('#dialog');
-    el.innerHTML = h`<form class="dlg" novalidate><div class="dhead">${title}</div>${note && h`<div class="dnote">${note}</div>`}
+    const opener = document.activeElement;
+    const behind = ['#main', '#page', '#form', '#sheet'].map(sel => $(sel)).filter(x => !x.inert);
+    el.innerHTML = h`<form class="dlg" novalidate role="dialog" aria-modal="true" aria-labelledby="dlg-title"><div class="dhead" id="dlg-title">${title}</div>${note && h`<div class="dnote">${note}</div>`}
       ${fields.map(f => h`<label class="dfield"><span>${f.label}</span>${f.type === 'select'
         ? h`<select name="${f.name}">${f.options.map(([v, l]) => h`<option value="${v}" ${v === f.value ? raw('selected') : ''}>${l}</option>`)}</select>`
         : h`<input name="${f.name}" type="${f.type === 'date' ? 'date' : 'text'}" ${f.type === 'number' ? raw('inputmode="decimal"') : ''}
@@ -127,11 +133,25 @@ function dialog(title, fields, ok = 'Save', note = '') {
       <div class="dbtns"><button type="button" class="cancel">Cancel</button><button type="submit" class="ok">${ok}</button></div></form>`;
     el.hidden = false;
     const form = el.querySelector('form');
+    const escape = e => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      done(null);
+    };
+    // Back leaves the screen it was asked from, so it cancels.
+    const left = () => done(null);
     const done = v => {
+      el.removeEventListener('keydown', escape);
+      window.removeEventListener('popstate', left);
+      behind.forEach(x => { x.inert = false; });
       el.hidden = true;
       el.innerHTML = '';
+      opener?.focus?.();
       resolve(v);
     };
+    behind.forEach(x => { x.inert = true; });
+    el.addEventListener('keydown', escape);
+    window.addEventListener('popstate', left);
     form.addEventListener('submit', e => {
       e.preventDefault();
       done(Object.fromEntries(new FormData(form)));
@@ -155,6 +175,7 @@ async function api(path, { method = 'GET', body } = {}) {
     throw new Error("Can't reach the server.");
   }
   if (r.status === 401) {
+    keepForm();
     location.href = '/login?next=' + encodeURIComponent('/' + location.hash);
     throw new Error('Not logged in.');
   }
@@ -239,7 +260,7 @@ function mainHash() {
 // Replace the current route (no new history entry) and show it.
 function replaceRoute(hash, histState = history.state) {
   history.replaceState(histState, '', hash);
-  onRoute();
+  route();
 }
 const setMain = () => replaceRoute(mainHash());
 const go = hash => { location.hash = hash; };
@@ -294,8 +315,22 @@ function onRoute() {
   const day = history.state && history.state.sheet;
   if (day) renderSheet(day); else $('#sheet').hidden = true;
 }
-window.addEventListener('popstate', onRoute);
-window.addEventListener('hashchange', onRoute);
+// Only the top screen takes the focus: the ones it covers are inert.
+function layers() {
+  const form = !$('#form').hidden;
+  const over = !$('#page').hidden;
+  const overForm = over && page && $('#page').classList.contains('top');
+  $('#main').inert = form || over || !$('#sheet').hidden;
+  $('#page').inert = form && !overForm;
+  $('#form').inert = !!overForm;
+  $('#sheet').inert = form || over;
+}
+function route() {
+  onRoute();
+  layers();
+}
+window.addEventListener('popstate', route);
+window.addEventListener('hashchange', route);
 
 // ---------------------------------------------------------------------------
 // Shared pieces
@@ -350,7 +385,7 @@ function txRow(r, { balance, first } = {}) {
   const cls = balance === undefined
     ? (r.type === '0' || r.type === '7' ? 'inc' : r.type === '1' || r.type === '8' ? 'exp' : 'tr')
     : (adds ? 'inc' : 'exp');
-  return h`<div class="row" data-uid="${r.uid}"><div class="c1">${left}</div>
+  return h`<div class="row" ${TAP} data-uid="${r.uid}"><div class="c1">${left}</div>
     <div class="c2"><div class="top">${top}</div><div class="bot">${bottom}</div></div>
     <div class="amt ${cls}">${money(r.amount, r.currency)}${balance !== undefined
       && h`<div class="bal">(${first ? 'Balance  ' : ''}${num(balance, currency(r.currency).decimals)})</div>`}</div></div>`;
@@ -441,7 +476,7 @@ function calendarGrid(days) {
     const key = iso(d);
     const day = byDate[key] || { income: 0, expense: 0 };
     const label = d.getDate() === 1 ? `${d.getMonth() + 1}.1` : d.getDate();
-    cells.push(h`<div class="cell ${d.getMonth() === state.month.getMonth() ? '' : 'out'}" data-date="${key}">
+    cells.push(h`<div class="cell ${d.getMonth() === state.month.getMonth() ? '' : 'out'}" data-date="${key}" ${TAP}>
       <div class="n ${d.getDay() === 0 ? 'sun' : ''} ${key === today ? 'today' : ''}">${label}</div>
       <div class="v"><div class="inc">${day.income ? mainNum(day.income) : nbsp}</div>
         <div class="exp">${day.expense ? mainNum(day.expense) : nbsp}</div>
@@ -463,7 +498,7 @@ function monthList(byDate, year) {
     const end = monthEnd(first);
     const [income, expense] = sumRange(byDate, first, end);
     const current = year === now.getFullYear() && m === now.getMonth();
-    out.push(h`<div class="prow" data-act="month" data-month="${ym(first)}">
+    out.push(h`<div class="prow" ${TAP} data-act="month" data-month="${ym(first)}">
       <div class="pname"><b>${monthNameFmt.format(first)}</b>${current && h`<small>${mmdd(first)} ~ ${mmdd(end)}</small>`}</div>
       <div class="pinc inc">${mainMoney(income)}</div>
       <div class="pexp"><div class="exp">${mainMoney(expense)}</div><small>${mainMoney(income - expense)}</small></div></div>`);
@@ -471,7 +506,7 @@ function monthList(byDate, year) {
     for (let w = weekStart(end); w >= weekStart(first); w = addDays(w, -7)) {
       const [wi, we] = sumRange(byDate, w, addDays(w, 6));
       const cur = iso(w) === thisWeek;
-      out.push(h`<div class="prow week ${cur ? 'cur' : ''}" data-act="week" data-month="${ym(first)}">
+      out.push(h`<div ${TAP} class="prow week ${cur ? 'cur' : ''}" data-act="week" data-month="${ym(first)}">
         <div class="pname">${mmdd(w)} ~ ${mmdd(addDays(w, 6))}</div>
         <div class="pinc inc">${mainMoney(wi)}</div>
         <div class="pexp"><div class="exp">${mainMoney(we)}</div><small>${cur ? 'Total ' : ''}${mainMoney(wi - we)}</small></div></div>`);
@@ -481,16 +516,20 @@ function monthList(byDate, year) {
 }
 
 // One day's transactions in a bottom sheet over the calendar.
+let sheetToken = 0;
 async function renderSheet(date) {
   const sheet = $('#sheet');
   sheet.hidden = false;
+  const token = ++sheetToken;
   let days;
   try {
     days = await loadDays(date, date);
   } catch (e) {
-    toast(e.message);
+    if (token === sheetToken) toast(e.message);
     return;
   }
+  // A later day was asked for meanwhile.
+  if (token !== sheetToken) return;
   const day = days[0] || { date, income: 0, expense: 0, rows: [] };
   sheet.innerHTML = h`<div class="panel-wrap">${dayHead(day)}
     <div class="list">${day.rows.length ? day.rows.map(r => txRow(r)) : h`<div class="empty">No transactions.</div>`}</div>
@@ -508,7 +547,7 @@ function budgetRow(b, child = false) {
   const ratio = b.amount > 0 ? b.spent / b.amount : 0;
   const over = b.spent > b.amount;
   const open = openBudgets.has(b.uid);
-  return h`<div class="budget ${child ? 'child' : ''}" ${b.children.length ? raw(`data-act="budget" data-uid="${piece(b.uid)}"`) : ''}>
+  return h`<div class="budget ${child ? 'child' : ''}" ${b.children.length ? raw(`data-act="budget" data-uid="${piece(b.uid)}" role="button" tabindex="0"`) : ''}>
       <div class="bl"><div class="bname">${b.name}${b.children.length ? icon(open ? 'down' : 'right') : ''}</div>
         <div class="bamt">${mainMoney(b.amount)}</div></div>
       <div class="br"><div class="bar"><div class="fill ${over ? 'over' : ''}" style="width:${Math.min(100, ratio * 100).toFixed(1)}%"></div>
@@ -579,6 +618,7 @@ async function renderStats() {
   try {
     data = await loadStats();
   } catch (e) {
+    if (token !== renderToken) return;
     view.innerHTML = h`<div class="scroll"><div class="empty">${e.message}</div></div>`;
     return;
   }
@@ -589,7 +629,7 @@ async function renderStats() {
     <button type="button" class="${stats.type === '1' ? 'on' : ''}" data-act="stats-type" data-key="1">Expenses&nbsp; ${mainMoney(data.expense.total)}</button></div>`;
   const cats = side.categories.filter(c => c.amount > 0);
   show(view, h`${tabs}<div class="scroll">${cats.length
-    ? h`<div class="pie">${pie(cats, side.total)}</div><div class="slist">${cats.map((c, i) => h`<div class="srow"
+    ? h`<div class="pie">${pie(cats, side.total)}</div><div class="slist">${cats.map((c, i) => h`<div class="srow" ${TAP}
         data-act="cat" data-uid="${c.uid}"><span class="pct" style="background:${colour(i)}">${share(c.amount, side.total)}%</span>
         <span class="name">${c.name || '(no category)'}</span><span class="amt">${mainMoney(c.amount)}</span></div>`)}</div>`
     : h`<div class="empty">No data available.</div>`}</div>`, `stats${statsTitle()}${stats.type}`);
@@ -688,6 +728,7 @@ async function renderAccounts() {
       chart = h`<div class="chart">${lineChart(values, labels)}</div>`;
     }
   } catch (e) {
+    if (token !== renderToken) return;
     view.innerHTML = h`<div class="scroll"><div class="empty">${e.message}</div></div>`;
     return;
   }
@@ -697,7 +738,7 @@ async function renderAccounts() {
     ['Total', mainNum(data.assets - data.liabilities), '']])}
     <div class="scroll">${chart}${data.groups.map(g => h`<div class="ghead"><span>${g.name}</span>
       <span class="${signed(g.total)}">${mainMoney(Math.abs(g.total))}</span></div>
-      ${g.accounts.map(a => h`<div class="arow" data-act="account" data-uid="${a.uid}"><span class="name">${a.name}</span>
+      ${g.accounts.map(a => h`<div class="arow" ${TAP} data-act="account" data-uid="${a.uid}"><span class="name">${a.name}</span>
         <span class="${signed(a.balance)}">${money(Math.abs(a.balance), a.currency)}</span></div>`)}`)}</div>`, 'accounts');
 }
 
@@ -786,7 +827,7 @@ function renderManagePage() {
         <button type="button" class="icon-btn" data-act="m-add-account" aria-label="Add an account">${icon('plus')}</button></header>
       <div class="scroll">${groups.map(([g, accounts]) => h`<div class="ghead"><span>${g.name}</span></div>
         ${accounts.map((a, i) => h`<div class="mrow ${a.status === '3' ? 'hidden' : ''}">
-          <span class="mname" data-act="m-rename-account" data-uid="${a.uid}">${a.name}${a.status === '3' && h`<span class="mtag">hidden</span>`}</span>
+          <span class="mname" ${TAP} data-act="m-rename-account" data-uid="${a.uid}">${a.name}${a.status === '3' && h`<span class="mtag">hidden</span>`}</span>
           ${moves('m-move-account', a.uid, i, accounts.length)}
           <button type="button" data-act="m-hide-account" data-uid="${a.uid}" aria-label="${a.status === '3' ? 'Show' : 'Hide'}">${icon(a.status === '3' ? 'eyeoff' : 'eye')}</button>
           <button type="button" data-act="m-delete-account" data-uid="${a.uid}" aria-label="Delete">${icon('trash')}</button></div>`)}`)}</div>`;
@@ -796,12 +837,12 @@ function renderManagePage() {
   el.innerHTML = h`<header class="topbar">${backButton()}<span class="title">Categories</span><span class="spacer"></span></header>
     ${subtabs([['1', 'Expense'], ['0', 'Income']], page.tree, 'm-tree')}
     <div class="scroll">${roots.map((r, i) => h`<div class="mrow">
-        <span class="mname" data-act="m-rename-category" data-uid="${r.uid}">${r.name}</span>
+        <span class="mname" ${TAP} data-act="m-rename-category" data-uid="${r.uid}">${r.name}</span>
         <button type="button" data-act="m-add-category" data-parent="${r.uid}" aria-label="Add a subcategory">${icon('plus')}</button>
         ${moves('m-move-category', r.uid, i, roots.length)}
         <button type="button" data-act="m-delete-category" data-uid="${r.uid}" aria-label="Delete">${icon('trash')}</button></div>
       ${r.children.map((c, j) => h`<div class="mrow child">
-        <span class="mname" data-act="m-rename-category" data-uid="${c.uid}">${c.name}</span>
+        <span class="mname" ${TAP} data-act="m-rename-category" data-uid="${c.uid}">${c.name}</span>
         ${moves('m-move-category', c.uid, j, r.children.length)}
         <button type="button" data-act="m-delete-category" data-uid="${c.uid}" aria-label="Delete">${icon('trash')}</button></div>`)}`)}
       <button type="button" class="madd" data-act="m-add-category" data-parent="">${icon('plus')}Add a category</button></div>`;
@@ -833,7 +874,7 @@ async function renderBookmarksPage() {
     const name = uid => (accountBy(uid) || {}).name || '';
     const where = b.type === '3' ? `${name(b.account)} → ${name(b.to_account)}` : name(b.account);
     const cls = b.type === '0' ? 'inc' : b.type === '1' ? 'exp' : 'tr';
-    return h`<div class="row brow" data-act="use-bookmark" data-bm="${b.uid}">
+    return h`<div class="row brow" ${TAP} data-act="use-bookmark" data-bm="${b.uid}">
       <div class="c1">${cat.root ? h`<div class="cat">${cat.root.name}</div><div class="sub">${cat.name}</div>` : h`<div class="cat">${cat.name}</div>`}</div>
       <div class="c2"><div class="top">${b.note ? h`<span class="note">${b.note}</span>` : where}</div>${b.note && h`<div class="bot">${where}</div>`}</div>
       <div class="amt ${cls}">${b.amount !== null ? money(b.amount, b.currency) : ''}</div>
@@ -974,7 +1015,7 @@ function searchRow(r) {
     : r.subcategory ? `${r.category}/${r.subcategory}` : r.category;
   const desc = r.description && h`<span class="desc">${r.description}</span>`;
   const cls = r.type === '0' || r.type === '7' ? 'inc' : r.type === '1' || r.type === '8' ? 'exp' : 'tr';
-  return h`<div class="row wide" data-uid="${r.uid}"><div class="c1"><div class="cat">${r.date}</div><div class="sub">${cat}</div></div>
+  return h`<div class="row wide" ${TAP} data-uid="${r.uid}"><div class="c1"><div class="cat">${r.date}</div><div class="sub">${cat}</div></div>
     <div class="c2"><div class="top">${r.note ? h`<span class="note">${r.note}</span>${desc}` : h`${where}${desc}`}</div>
       ${r.note && h`<div class="bot">${where}</div>`}</div>
     <div class="amt ${cls}">${money(r.amount, r.currency)}</div></div>`;
@@ -1014,8 +1055,8 @@ async function renderCategoryPage() {
     <div class="scroll">
       <div class="bigtotal"><div class="lbl">Total</div><div class="val">${mainMoney(shown)}</div></div>
       <div class="sublist">
-        <div class="subrow ${page.child ? '' : 'sel'}" data-act="child" data-uid=""><span>All</span><span>100%</span><span>${mainMoney(root.amount)}</span></div>
-        ${root.children.map(c => h`<div class="subrow ${c.uid === page.child ? 'sel' : ''}" data-act="child" data-uid="${c.uid}">
+        <div ${TAP} class="subrow ${page.child ? '' : 'sel'}" data-act="child" data-uid=""><span>All</span><span>100%</span><span>${mainMoney(root.amount)}</span></div>
+        ${root.children.map(c => h`<div ${TAP} class="subrow ${c.uid === page.child ? 'sel' : ''}" data-act="child" data-uid="${c.uid}">
           <span>${c.name}</span><span>${share(c.amount, root.amount)}%</span><span>${mainMoney(c.amount)}</span></div>`)}
       </div>
       <div class="chart">${lineChart(values, labels)}</div>
@@ -1126,7 +1167,7 @@ async function renderAccountPage() {
       balance += dep - wd;
       const now = new Date();
       const current = page.view === 'monthly' ? ym(a) === ym(now) : a.getFullYear() === now.getFullYear();
-      return h`<div class="prow ${current ? 'cur' : ''}" data-act="account-open" data-date="${iso(a)}">
+      return h`<div ${TAP} class="prow ${current ? 'cur' : ''}" data-act="account-open" data-date="${iso(a)}">
         <div class="pname"><b>${page.view === 'monthly' ? monthNameFmt.format(a) : a.getFullYear()}</b>
           <small>${page.view === 'monthly' ? `${mmdd(a)} ~ ${mmdd(b)}` : ''}</small></div>
         <div class="pinc"><div class="inc">${m(dep)}</div><small>${m(dep - wd)}</small></div>
@@ -1169,6 +1210,22 @@ function formDirty() {
   return !F.blank || !!(F.category || F.amount || F.note || F.description || F.to_account || F.fee);
 }
 
+// What's typed survives being logged out: kept in this tab until the same
+// user is back at the same form.
+const KEPT_FORM = 'mmw_form';
+function keepForm() {
+  if (F && !F.loading && !F.saved && formDirty()) {
+    sessionStorage.setItem(KEPT_FORM, JSON.stringify({ user: CFG.user, form: F }));
+  }
+}
+function keptForm() {
+  let kept = null;
+  try { kept = JSON.parse(sessionStorage.getItem(KEPT_FORM)); } catch (e) { /* none */ }
+  if (!kept || kept.user !== CFG.user || kept.form.hash !== location.hash) return null;
+  sessionStorage.removeItem(KEPT_FORM);
+  return kept.form;
+}
+
 async function openForm(kind, args) {
   // cur: the currency the amount is typed in, null for the account's own;
   // fee, fee_category: a transfer's fee, shown once feeOn; to_amount: what
@@ -1177,6 +1234,13 @@ async function openForm(kind, args) {
     amount: '', to_amount: '', cur: null, note: '', description: '', parent: null, fresh: false, feeOn: false, fee: '',
     fee_category: '' };
   loadNotes();
+  const kept = keptForm();
+  if (kept) {
+    F = kept;
+    $('#form').hidden = false;
+    renderForm();
+    return;
+  }
   if (kind === 'add') {
     F = { ...base, mode: 'add', panel: 'account', ...(pendingCopy || {}) };
     F.blank = !pendingCopy;
@@ -1197,6 +1261,7 @@ async function openForm(kind, args) {
   F.hash = location.hash;
   $('#form').hidden = false;
   renderForm();
+  if (byKey) focusPanel();
   if (kind === 'edit') {
     const uid = args[0];
     try {
@@ -1222,16 +1287,30 @@ async function openForm(kind, args) {
       F.orig = { ...F };
       renderForm();
     } catch (e) {
+      // Already left: Back would leave the screen under it too.
+      if (!F || F.uid !== uid) return;
       toast(e.message);
       back();
     }
   }
 }
 
+// The database changed while the form was open.
+let stale = false;
+
 function closeFormScreen() {
   F = null;
   $('#form').hidden = true;
   $('#form').innerHTML = '';
+  if (stale) {
+    stale = false;
+    refresh().catch(() => { stale = true; });
+  }
+}
+async function refresh() {
+  await reloadData();
+  routeKey = null;
+  route();
 }
 
 // The category tree a picker shows: a fee's is always the expense tree.
@@ -1282,15 +1361,17 @@ function suggestNotes(text) {
 }
 
 function evalAmount(text) {
-  const terms = String(text).match(/[+-]?[^+-]+/g);
+  // A trailing + or - hasn't got its number yet.
+  const terms = String(text).replace(/[+-]+$/, '').match(/[+-]?[^+-]+/g);
   if (!terms) return NaN;
   return terms.reduce((sum, t) => sum + parseFloat(t), 0);
 }
 
 function field(label, value, { panel, extra } = {}) {
+  const tap = panel && raw(`data-act="panel" data-panel="${panel}" role="button" tabindex="0"`);
   return h`<div class="field ${F.panel === panel && panel ? 'on' : ''}">
     <div class="lbl">${label}</div>
-    <div class="val" ${panel ? raw(`data-act="panel" data-panel="${panel}"`) : ''}>
+    <div class="val" ${tap} ${panel && raw(`aria-label="${piece(`${label} ${value}`)}"`)}>
       <span>${value}</span>${extra}</div></div>`;
 }
 
@@ -1300,8 +1381,17 @@ function padText(key) {
   return F.panel === key ? `${currency(cur).symbol} ${F[key]}` : F[key] === '' ? '' : money(evalAmount(F[key]), cur);
 }
 
+// Which control of the form has the focus, to give it back after a redraw.
+function focused(el) {
+  const a = document.activeElement;
+  if (!a || !a.dataset || !el.contains?.(a)) return null;
+  const marks = ['act', 'panel', 'key', 'uid', 'type', 'f'].filter(k => a.dataset[k] !== undefined);
+  return marks.length ? marks.map(k => `[data-${k}="${CSS.escape(a.dataset[k])}"]`).join('') : null;
+}
+
 function renderForm() {
   const el = $('#form');
+  const focus = focused(el);
   const t = F.type;
   const transfer = t === '3';
   const adjustment = t === '7' || t === '8';
@@ -1337,10 +1427,10 @@ function renderForm() {
         field('Fee', padText('fee'), { panel: 'fee' }),
         field('Fee type', categoryLabel(F.fee_category, 'fee_category'), { panel: 'fee_category' })]}
       <div class="field"><div class="lbl">Note</div><div class="val">
-        <input class="plain" data-f="note" value="${F.note}" autocomplete="off" enterkeyhint="done"></div></div>
+        <input class="plain" data-f="note" aria-label="Note" value="${F.note}" autocomplete="off" enterkeyhint="done"></div></div>
       <div class="suggest" hidden></div>
     </div>
-    <div class="desc-block"><textarea data-f="description" rows="1" placeholder="Description">${F.description}</textarea></div>
+    <div class="desc-block"><textarea data-f="description" rows="1" placeholder="Description" aria-label="Description">${F.description}</textarea></div>
     ${F.mode === 'add'
       ? h`<div class="actions"><button type="button" class="save" data-act="save">Save</button>
           <button type="button" class="cont" data-act="continue">Continue</button></div>`
@@ -1350,6 +1440,7 @@ function renderForm() {
           ${!(t === '7' || t === '8') && h`<button type="button" class="half" data-act="bookmark">${icon('star')}Bookmark</button>`}</div>`}
   </div>${formPanel()}`;
   autosize(el.querySelector('textarea'));
+  if (focus) el.querySelector(focus)?.focus();
 }
 
 function autosize(textarea) {
@@ -1398,9 +1489,12 @@ function setPanel(panel) {
     F.parent = (tree().find(r => r.uid === current || r.children.some(c => c.uid === current)) || {}).uid || null;
   }
   if (PADS[panel]) F.fresh = F[panel] !== '';
-  document.activeElement?.blur?.();
+  // Puts a phone's own keyboard away.
+  if (document.activeElement?.matches?.('input, textarea')) document.activeElement.blur();
   renderForm();
+  if (byKey && panel) focusPanel();
 }
+const focusPanel = () => $('#form .panel :is(.opts, .cat-cols, .pad) button:not(.blank)')?.focus();
 
 // After the account, the category, then the amount, as in the app.
 function nextPanel(from) {
@@ -1490,7 +1584,7 @@ function formSaved(form) {
     back();
   } else {
     routeKey = null;
-    onRoute();
+    route();
   }
 }
 
@@ -1808,6 +1902,34 @@ function movePage(by) {
   replaceRoute(pageHash());
 }
 
+// Whether the last thing done was with the keyboard: then an opened panel
+// takes the focus.
+let byKey = false;
+document.addEventListener('pointerdown', () => { byKey = false; });
+document.addEventListener('keydown', e => {
+  byKey = true;
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !$('#dialog').hidden) return;
+  const el = e.target;
+  if ((e.key === 'Enter' || e.key === ' ') && el.matches('[role="button"]')) {
+    e.preventDefault();
+    el.click();
+    return;
+  }
+  if (!F || !F.panel || el.matches('input, textarea, select')) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    setPanel(null);
+    return;
+  }
+  // The amount pad takes a real keyboard too.
+  if (!PADS[F.panel]) return;
+  const key = e.key === 'Backspace' ? 'back' : e.key === ',' ? '.'
+    : e.key === 'Enter' && !el.matches('button') ? 'done' : /^[0-9.+-]$/.test(e.key) ? e.key : null;
+  if (!key) return;
+  e.preventDefault();
+  pressKey(key);
+});
+
 document.addEventListener('click', e => {
   // Desktop browsers only open a date or time picker from its own button.
   if (e.target.matches('.pick input')) {
@@ -1831,7 +1953,7 @@ document.addEventListener('click', e => {
   const cell = e.target.closest('.cell[data-date]');
   if (cell) {
     history.pushState({ sheet: cell.dataset.date }, '', location.hash);
-    onRoute();
+    route();
     return;
   }
   if (e.target.id === 'sheet') back();
@@ -1897,12 +2019,10 @@ document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible') return;
   try {
     const { mtime } = await api('/api/db-status');
-    if (dbMtime !== null && mtime !== dbMtime && !F) {
-      await reloadData();
-      routeKey = null;
-      onRoute();
-    }
+    const changed = dbMtime !== null && mtime !== dbMtime;
     dbMtime = mtime;
+    if (changed && F) stale = true;
+    else if (changed) await refresh();
   } catch (e) { /* offline: keep what's shown */ }
 });
 
@@ -1926,6 +2046,6 @@ document.addEventListener('visibilitychange', async () => {
   } else if (!target || target === '#') {
     history.replaceState(null, '', mainHash());
   }
-  onRoute();
+  route();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 })();

@@ -43,7 +43,7 @@
         title="ZCATEGORY.uid={{ root.uid }} | STATUS=0 (root) | TYPE={{ root.TYPE }} &mdash; drag to reorder among root categories">
       <td data-col="name" title="NAME">
         <input type="text" value="{{ root.NAME }}"
-               onchange="patchField('/api/categories/{{ root.uid }}/{{ root.TYPE }}', 'NAME', this.value, this)">
+               onchange="patchField('/api/categories/{{ root.uid|urlencode }}/{{ root.TYPE }}', 'NAME', this.value, this)">
       </td>
       <td class="amount" data-col="rows">{{ rows_cell(root.uid, 0) }}</td>
       <td class="amount" data-col="total">{{ total_cell(root.uid, 0) }}</td>
@@ -58,7 +58,7 @@
         title="ZCATEGORY.uid={{ k.uid }} | STATUS=2 (child) | pUid={{ root.uid }} | TYPE={{ k.TYPE }} &mdash; drag to reorder within {{ root.NAME }}">
       <td data-col="name" title="NAME">
         <input type="text" value="{{ k.NAME }}"
-               onchange="patchField('/api/categories/{{ k.uid }}/{{ k.TYPE }}', 'NAME', this.value, this)">
+               onchange="patchField('/api/categories/{{ k.uid|urlencode }}/{{ k.TYPE }}', 'NAME', this.value, this)">
       </td>
       <td class="amount" data-col="rows">{{ rows_cell(k.uid, 0) }}</td>
       <td class="amount" data-col="total">{{ total_cell(k.uid, 0) }}</td>
@@ -93,7 +93,7 @@
         title="ZCATEGORY.uid={{ root.uid }} | STATUS=0 (root) | TYPE={{ root.TYPE }} &mdash; drag to reorder among root categories">
       <td data-col="name" title="NAME">
         <input type="text" value="{{ root.NAME }}"
-               onchange="patchField('/api/categories/{{ root.uid }}/{{ root.TYPE }}', 'NAME', this.value, this)">
+               onchange="patchField('/api/categories/{{ root.uid|urlencode }}/{{ root.TYPE }}', 'NAME', this.value, this)">
       </td>
       <td class="amount" data-col="rows">{{ rows_cell(root.uid, 1) }}</td>
       <td class="amount" data-col="total">{{ total_cell(root.uid, 1) }}</td>
@@ -108,7 +108,7 @@
         title="ZCATEGORY.uid={{ k.uid }} | STATUS=2 (child) | pUid={{ root.uid }} | TYPE={{ k.TYPE }} &mdash; drag to reorder within {{ root.NAME }}">
       <td data-col="name" title="NAME">
         <input type="text" value="{{ k.NAME }}"
-               onchange="patchField('/api/categories/{{ k.uid }}/{{ k.TYPE }}', 'NAME', this.value, this)">
+               onchange="patchField('/api/categories/{{ k.uid|urlencode }}/{{ k.TYPE }}', 'NAME', this.value, this)">
       </td>
       <td class="amount" data-col="rows">{{ rows_cell(k.uid, 1) }}</td>
       <td class="amount" data-col="total">{{ total_cell(k.uid, 1) }}</td>

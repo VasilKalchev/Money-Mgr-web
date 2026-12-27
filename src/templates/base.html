@@ -9,6 +9,10 @@
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <script>
+  // Here, since the pages' own scripts call it as they load.
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
   // Keys used to be prefixed mm_; carry them over to mmw_ once.
   try {
     for (const k of Object.keys(localStorage)) {
@@ -89,6 +93,8 @@
   .col-resizer:hover, .col-resizer.active { background: var(--accent); opacity: 0.5; }
   .note-col { min-width: 180px; }
   button.btn-secondary:disabled { opacity: 0.4; cursor: default; }
+  .save-error { color: #f37c64; margin-top: 4px; }
+  .save-error button { margin-left: 6px; }
   tr:last-child td { border-bottom: none; }
   tr:hover td { background: #232328; }
   .amount { text-align: right; font-variant-numeric: tabular-nums; }
@@ -310,8 +316,8 @@
 <button type="button" id="jump-to-top" title="Jump to top" onclick="window.scrollTo({top: 0, behavior: 'smooth'})">&uarr;</button>
 
 <div id="save-dialog-overlay">
-  <div class="card">
-    <h2 style="margin-top:0;">Review changes</h2>
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title">
+    <h2 style="margin-top:0;" id="save-dialog-title">Review changes</h2>
     <p class="muted">Nothing has been written to the database yet. Confirming applies each change immediately, one write per row/field, and cannot be undone.</p>
     <div id="save-dialog-body-wrap">
       <table id="save-dialog-table">
@@ -543,11 +549,23 @@ function patchField(url, field, value, el) {
   }
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
+// Why the last Save couldn't write an entry, by its key.
+const failed = new Map();
+let dialogOpener = null;
 
 function openSaveDialog() {
+  if (document.getElementById('save-dialog-overlay').style.display !== 'flex') dialogOpener = document.activeElement;
+  renderSaveDialog();
+  document.getElementById('save-dialog-overlay').style.display = 'flex';
+  document.getElementById('confirm-save-btn').focus();
+}
+function removePending(key) {
+  setPending(getPending().filter(p => p.key !== key));
+  failed.delete(key);
+  if (getPending().length) renderSaveDialog();
+  else window.location.reload();
+}
+function renderSaveDialog() {
   const pending = getPending();
   const body = document.getElementById('save-dialog-body');
   // Amounts in the format they were typed in, with every decimal they have.
@@ -555,17 +573,32 @@ function openSaveDialog() {
     : p.field === 'AMOUNT_ACCOUNT' && v !== '' && !isNaN(v) ? formatAmount(v, LOCALE, 2, { maximumFractionDigits: 6 }) : v);
   body.innerHTML = pending.map(p => `
     <tr>
-      <td>${escapeHtml(p.label)}</td>
+      <td>${escapeHtml(p.label)}${failed.has(p.key) ? `<div role="alert" class="save-error">${escapeHtml(failed.get(p.key))}
+        <button type="button" class="btn-secondary" data-remove="${escapeHtml(p.key)}">Remove this change</button></div>` : ''}</td>
       <td>${escapeHtml(p.fieldLabel)}</td>
       <td class="muted">${escapeHtml(shown(p, p.oldValue))}</td>
       <td>${escapeHtml(shown(p, p.value))}</td>
     </tr>`).join('');
+  body.querySelectorAll('[data-remove]').forEach(b => b.addEventListener('click', () => removePending(b.dataset.remove)));
   document.getElementById('save-dialog-count').textContent = pending.length;
-  document.getElementById('save-dialog-overlay').style.display = 'flex';
 }
 function closeSaveDialog() {
   document.getElementById('save-dialog-overlay').style.display = 'none';
+  dialogOpener?.focus?.();
 }
+document.addEventListener('keydown', e => {
+  const overlay = document.getElementById('save-dialog-overlay');
+  if (overlay.style.display !== 'flex') return;
+  if (e.key === 'Escape') {
+    closeSaveDialog();
+  } else if (e.key === 'Tab') {
+    // Keeps the focus in the dialog.
+    const all = [...overlay.querySelectorAll('button:not(:disabled)')];
+    const i = all.indexOf(document.activeElement);
+    e.preventDefault();
+    all[(i + (e.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
+  }
+});
 function discardAllPending() {
   if (!confirm('Discard all pending changes? They were never written to the database.')) return;
   setPending([]);
@@ -573,28 +606,42 @@ function discardAllPending() {
   window.location.reload();
 }
 
+let saving = false;
+
+// Each change is its own write: one the server refuses stays listed, with
+// why and a button to drop it, and the others still go in.
 async function confirmSave() {
   const btn = document.getElementById('confirm-save-btn');
   btn.disabled = true;
-  let remaining = getPending();
+  saving = true;
+  failed.clear();
   try {
-    while (remaining.length) {
-      const p = remaining[0];
+    for (const p of getPending()) {
       const method = p.method || 'PATCH';
-      const res = await fetch(p.url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: method === 'DELETE' ? undefined : JSON.stringify(p.payload),
-      });
-      const data = await res.json();
-      if (!data.ok) throw new Error(`${p.label} / ${p.fieldLabel}: ${data.error || 'save failed'}`);
+      let res;
+      try {
+        res = await fetch(p.url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: method === 'DELETE' ? undefined : JSON.stringify(p.payload),
+        });
+      } catch (e) {
+        alert(`Save stopped: can't reach the server.\n${getPending().length} change(s) still pending.`);
+        return;
+      }
+      // A proxy's error page isn't JSON.
+      const data = await res.json().catch(() => ({ error: `the server answered ${res.status}` }));
+      if (!data.ok) {
+        failed.set(p.key, data.error || 'save failed');
+        continue;
+      }
       if (typeof data.mtime !== 'undefined') knownMtime = data.mtime;
-      remaining = remaining.slice(1);
-      setPending(remaining);
+      setPending(getPending().filter(q => q.key !== p.key));
     }
-    window.location.reload();
-  } catch (e) {
-    alert('Save stopped: ' + e.message + `\n${remaining.length} change(s) still pending.`);
+    if (failed.size) renderSaveDialog();
+    else window.location.reload();
+  } finally {
+    saving = false;
     btn.disabled = false;
   }
 }
@@ -744,11 +791,20 @@ function applyReorder(movedRow, opts) {
 // so they don't trigger a self-inflicted reload.
 // A 401 (logged out elsewhere) also reloads, which lands on the login page.
 let knownMtime = {{ db_mtime | tojson }};
+// Not while that would lose something: a save under way, a field being typed
+// in, a chosen file, a half-filled add form or a merge's choices.
+function busy() {
+  const a = document.activeElement;
+  return saving || document.hidden || location.pathname === '/sync'
+    || (a && a.matches('input:not([type=checkbox], [type=radio]), textarea, select'))
+    || [...document.querySelectorAll('input[type=file], #add-amount')].some(el => el.value !== '');
+}
 if ({{ 'true' if user else 'false' }}) setInterval(async () => {
+  if (busy()) return;
   try {
     const res = await fetch('/api/db-status');
     const data = await res.json();
-    if (data.mtime !== knownMtime) {
+    if (data.mtime !== knownMtime && !busy()) {
       window.location.reload();
     }
   } catch (e) {

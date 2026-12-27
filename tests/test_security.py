@@ -67,7 +67,9 @@ def test_login_flow_and_throttling(anon):
             s["csrf"] = "t"
         return anon.post("/login", data={"username": "alice", "password": pw, "csrf_token": "t"})
 
-    assert attempt("wrong").status_code in (200, 401)
+    assert attempt("wrong").status_code == 200  # the form again
+    with anon.session_transaction() as s:
+        assert "user" not in s
     r = attempt("correct horse")
     assert r.status_code == 302
     with anon.session_transaction() as s:
@@ -138,6 +140,7 @@ def test_post_without_token_rejected(client):
 
 def test_post_with_wrong_token_rejected(client):
     r = client.post("/db/backup", headers={"X-CSRF-Token": "wrong"})
+    assert r.status_code == 302
     assert dbstore.store_for("alice").backup_count() == 0
 
 
@@ -190,7 +193,10 @@ def test_proxy_header_auth(data_dir, monkeypatch):
     c = appmod.app.test_client()
     # test client peer is 127.0.0.1: trusted, so the header is honored and creates the account
     r = c.get("/api/transactions/uids", headers={"X-Remote-User": "Newbie"})
-    assert r.status_code != 401
+    assert r.status_code == 409  # logged in, with no database yet
+    with c.session_transaction() as s:
+        assert "user" not in s  # the header alone, no session made from it
+    assert c.get("/api/v1/status", headers={"X-Remote-User": "Newbie"}).get_json()["user"] == "newbie"
     assert users.get("newbie")["password_hash"] == ""
     # an untrusted peer cannot use the header
     r = c.get("/api/transactions/uids", headers={"X-Remote-User": "alice"},

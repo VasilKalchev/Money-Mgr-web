@@ -306,7 +306,7 @@
         <span class="group-diff" style="font-size:11px;"></span>
       </td>
       <td data-col="account" class="nowrap" title="assetUid = {{ r.account_uid }}{{ ' | toAssetUid = ' ~ r.to_account_uid if r.DO_TYPE in ('3', '4') }}">
-        <select class="account-select" onchange="patchField('/api/transactions/{{ r.uid }}', 'assetUid', this.value, this)">
+        <select class="account-select" onchange="patchField('/api/transactions/{{ r.uid|urlencode }}', 'assetUid', this.value, this)">
           {% for a in accounts %}
           <option value="{{ a.uid }}" {{ 'selected' if a.uid == r.account_uid }}>{{ a.NIC_NAME }}</option>
           {% endfor %}
@@ -314,7 +314,7 @@
         {% if r.DO_TYPE in ('3', '4') %}
           {{ '&rarr;'|safe if r.DO_TYPE == '3' else '&larr;'|safe }}
           <select class="to-account-select" title="toAssetUid: the other side of the transfer"
-                  onchange="patchField('/api/transactions/{{ r.uid }}', 'toAssetUid', this.value, this)">
+                  onchange="patchField('/api/transactions/{{ r.uid|urlencode }}', 'toAssetUid', this.value, this)">
             {% for a in accounts %}
             <option value="{{ a.uid }}" {{ 'selected' if a.uid == r.to_account_uid }}>{{ a.NIC_NAME }}</option>
             {% endfor %}
@@ -332,7 +332,7 @@
       </td>
       <td data-col="subcategory" title="ctgUid={{ r.ctgUid }}">
         <select class="sub-select" data-current="{{ r.ctgUid }}"
-                onchange="patchField('/api/transactions/{{ r.uid }}', 'ctgUid', this.value, this)">
+                onchange="patchField('/api/transactions/{{ r.uid|urlencode }}', 'ctgUid', this.value, this)">
         </select>
       </td>
       {% else %}
@@ -345,17 +345,17 @@
       {% endif %}
       <td data-col="note" title="ZCONTENT">
         <input type="text" value="{{ r.ZCONTENT or '' }}" list="note-suggestions"
-               onchange="patchField('/api/transactions/{{ r.uid }}', 'ZCONTENT', this.value, this)">
+               onchange="patchField('/api/transactions/{{ r.uid|urlencode }}', 'ZCONTENT', this.value, this)">
       </td>
       <td data-col="description" title="ZDATA">
         <span class="desc-display" tabindex="0"></span>
         <input type="text" class="desc-input" value="{{ r.ZDATA or '' }}" style="display:none" list="desc-suggestions"
-               onchange="patchField('/api/transactions/{{ r.uid }}', 'ZDATA', this.value, this); stopEditDesc(this)">
+               onchange="patchField('/api/transactions/{{ r.uid|urlencode }}', 'ZDATA', this.value, this); stopEditDesc(this)">
       </td>
       <td class="amount" data-col="amount" title="AMOUNT_ACCOUNT (raw)={{ r.AMOUNT_ACCOUNT }}, in the account's own currency (assetUid &rarr; ASSETS.currencyUid)">
         <input type="text" inputmode="decimal" value="{{ r.AMOUNT_ACCOUNT | amt }}" data-orig="{{ r.AMOUNT_ACCOUNT }}" data-decimals="{{ r.account_decimals }}"
                class="amount-input {{ 'income' if r.DO_TYPE in ('0','7') else ('expense' if r.DO_TYPE in ('1','8') else '') }}"
-               onchange="patchAmount('/api/transactions/{{ r.uid }}', this)">
+               onchange="patchAmount('/api/transactions/{{ r.uid|urlencode }}', this)">
         {{ r.account_currency_iso }}
       </td>
       <td class="amount" data-col="entered" title="IN_ZMONEY (raw)={{ r.IN_ZMONEY }}">
