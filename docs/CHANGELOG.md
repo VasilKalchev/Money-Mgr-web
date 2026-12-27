@@ -112,6 +112,7 @@ Notable changes to Money Mgr web. The format follows
 
 ### Security
 
+- Updated certifi, which trusted root certificates with compromised keys.
 - API: `POST /transactions` refuses unknown fields.
 - API request bodies are limited to 8 MB.
 - Behind a login proxy, the first account needs the setup code like any
