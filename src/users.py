@@ -1,15 +1,17 @@
 """User accounts, kept in app.json under "users":
 
     {"<name>": {"password_hash": "...", "admin": true, "created": "...",
-                "session_version": 1,
+                "session_version": 123456,
                 "api_tokens": {"<id>": {"name": "...", "hash": "...", "write": false,
                                         "created": "...", "last_used": "..."}}}}
 
 A user's data lives in dbstore.store_for(name). password_hash is "" for
 users created by the trusted proxy header who never set a password; they
 can't log in with the form. Bumping session_version logs out every
-session of that user (password change, removal). API tokens are separate
-from the password and stay valid until revoked or the user is removed.
+session of that user (password change). It starts at a random number, so the
+sessions of a removed account don't fit a new one with its name. API tokens
+are separate from the password and stay valid until revoked or the user is
+removed.
 """
 import hashlib
 import hmac
@@ -98,7 +100,7 @@ def create(name, password, admin=False):
             "password_hash": generate_password_hash(password) if password else "",
             "admin": bool(admin or first),
             "created": datetime.now().isoformat(timespec="seconds"),
-            "session_version": 1,
+            "session_version": secrets.randbelow(2 ** 48) + 1,
         }
 
     dbstore.update_app_config(add)

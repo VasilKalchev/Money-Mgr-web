@@ -53,6 +53,14 @@ def test_removed_user_session_is_dead(client):
     assert client.get("/api/transactions/uids").status_code == 401
 
 
+def test_removed_user_session_stays_dead_when_the_name_is_used_again(client):
+    users.create("bob", "longenough")
+    users.set_admin("bob", True)
+    users.remove("alice")
+    users.create("alice", "brand new pass")
+    assert client.get("/api/transactions/uids").status_code == 401
+
+
 def test_login_flow_and_throttling(anon):
     def attempt(pw):
         with anon.session_transaction() as s:
@@ -103,12 +111,21 @@ def test_wrong_current_passwords_are_throttled(client):
     ("//evil.com", False),
     ("https://evil.com", False),
     ("/\\evil.com", False),
+    ("/\t/evil.com", False),  # browsers drop tabs and newlines
+    ("/\n/evil.com", False),
+    ("/\r//evil.com", False),
     ("", False),
     (None, False),
 ])
 def test_safe_next(target, ok):
     with appmod.app.test_request_context():
         assert (appmod._safe_next(target) == target) is ok
+
+
+@pytest.mark.parametrize("sneaky", ["/%09/evil.com", "/%0A/evil.com"])
+def test_login_link_cannot_lead_to_another_site(client, sneaky):
+    r = client.get(f"/login?next={sneaky}")
+    assert r.status_code == 302 and r.headers["Location"] == "/"
 
 
 # -- CSRF ----------------------------------------------------------------------
@@ -198,7 +215,7 @@ def test_no_database_redirects_to_setup(data_dir):
     users.create("bob", "longenough")
     c = appmod.app.test_client()
     with c.session_transaction() as s:
-        s.update(user="bob", ver=1, csrf="t")
+        s.update(user="bob", ver=users.get("bob")["session_version"], csrf="t")
     assert "/setup" in c.get("/editor/transactions").headers["Location"]
     assert c.get("/api/transactions/uids").status_code == 409
 

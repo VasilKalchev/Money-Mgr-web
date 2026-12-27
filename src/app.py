@@ -97,11 +97,11 @@ def get_db(readonly=True):
         # Safety net for any write path that bypasses _require_db().
         check_db_supported(db_path)
     if readonly:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con = dbstore.connect(db_path)
         con.execute("ATTACH DATABASE ? AS mmw", (f"file:{store.changes_path}?mode=ro",))
     else:
         store.backup_once()
-        con = sqlite3.connect(db_path)
+        con = dbstore.connect(db_path, readonly=False)
         con.execute("ATTACH DATABASE ? AS mmw", (store.changes_path,))
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = OFF")
@@ -279,7 +279,8 @@ def _authenticate():
         g.user, g.via_proxy = name, True
     elif session.get("user"):
         u = users.get(session["user"])
-        # A password change or removal bumps/drops the version: log out.
+        # A password change bumps the version, and an account made anew under
+        # a removed one's name starts at another: log out.
         if u and u.get("session_version", 1) == session.get("ver"):
             g.user = session["user"]
         else:
@@ -366,8 +367,11 @@ def _try_again(wait):
 
 
 def _safe_next(target):
-    """Only follow same-site relative redirects after login."""
-    if target and target.startswith("/") and not target.startswith("//") and "\\" not in target:
+    """Only follow same-site relative redirects after login. Browsers drop
+    tabs and newlines from a URL and read a backslash as a slash, so
+    "/<tab>/evil.com" would go to evil.com."""
+    if (target and target.startswith("/") and not target.startswith("//")
+            and not any(c < " " or c in "\\\x7f" for c in target)):
         return target
     return url_for("index")
 

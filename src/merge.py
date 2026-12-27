@@ -26,11 +26,12 @@ every row that differs is a conflict.
 """
 import hashlib
 import json
-import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from difflib import SequenceMatcher
+
+from dbstore import connect
 
 SKIP_TABLES = {"android_metadata", "sqlite_sequence"}
 # Row identity per table; uid everywhere else. Matched case-insensitively
@@ -136,7 +137,7 @@ class Snapshot:
 
     def __init__(self, path):
         self.path = path
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con = connect(path)
         try:
             self.user_version = con.execute("PRAGMA user_version").fetchone()[0]
             names = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
@@ -511,8 +512,8 @@ class Plan:
         resolution applied. Rows copied from the app keep their primary key
         when it's free here, so anything still joined on the numeric ids
         keeps working."""
-        src = sqlite3.connect(f"file:{self.local.path}?mode=ro", uri=True)
-        dst = sqlite3.connect(out_path)
+        src = connect(self.local.path)
+        dst = connect(out_path, readonly=False)
         try:
             src.backup(dst)
             src.close()

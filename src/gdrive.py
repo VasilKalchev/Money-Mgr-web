@@ -193,12 +193,17 @@ def _quote(value):
 
 
 def find_folder(store, name):
+    """The id of the user's own folder with this name, the newest if there
+    are more. Folders others shared don't count: anyone can share one with
+    the same name, and sync would merge their file and upload over it."""
     files = _get(
-        store, "files", q=f"mimeType='application/vnd.google-apps.folder' and name='{_quote(name)}' and trashed=false",
+        store, "files", q=f"mimeType='application/vnd.google-apps.folder' and name='{_quote(name)}' and trashed=false "
+                          "and 'me' in owners",
         fields="files(id,name)", orderBy="modifiedTime desc", pageSize=10,
     ).json()["files"]
     if not files:
-        raise GDriveError(f"No folder named \"{name}\" found in this Google Drive.")
+        raise GDriveError(f"No folder of your own named \"{name}\" found in this Google Drive. "
+                          "Folders shared by others aren't used.")
     return files[0]["id"]
 
 

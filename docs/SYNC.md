@@ -31,8 +31,8 @@ swaps the file in atomically and makes it the sync base.
 
 `install_db()` and `install_merged()` share `Store._install()`:
 
-1. Check the new file (`check_db_file()`: version, `quick_check`, MM's
-   tables), back up the old one, copy the next base to
+1. Check the new file (`check_db_file()`: version, no triggers or views,
+   `quick_check`, MM's tables), back up the old one, copy the next base to
    `sync/next-base.mmbak`. A failure up to here changes nothing.
 2. Write `sync/install.json`, which settles it: the install will happen.
 3. `_finish_install()`: swap the db in, stamp the changed rows, move the
@@ -74,9 +74,11 @@ likely duplicates or broken references to settle. Applying it goes through
 file alongside. A snapshot that changes nothing is applied right away.
 
 - Drive (`/db/sync` -> `dbsync.sync_gdrive()`): the newest `MM*.mmbak`
-  (by `modifiedTime`) is merged, then the result replaces that file's
-  content on Drive, keeping its name and id, since the app only offers its
-  own backups for restoring (`dbsync.push()`). Nothing new on Drive but
+  (by `modifiedTime`) in the user's own folder of the configured name
+  (folders others shared don't count, see `gdrive.find_folder()`) is
+  merged, then the result replaces that file's content on Drive, keeping
+  its name and id, since the app only offers its own backups for restoring
+  (`dbsync.push()`). Nothing new on Drive but
   local changes: push them. `replace=1` installs the snapshot instead.
 - Manual (`/db/sync/upload` -> `dbsync.sync_file()`); the result comes
   back to the app via `/db/download`.

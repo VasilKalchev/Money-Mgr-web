@@ -154,6 +154,31 @@ def test_editor_can_add_again_after_a_failure(client):
     assert d["sent"] == 2 and len(d["alerts"]) == 1
 
 
+def test_editor_pickers_show_names_as_text(client):
+    evil = "</option></select><img src=x onerror=alert(1)>"
+    for table, col in (("ASSETS", "NIC_NAME"), ("ZCATEGORY", "NAME")):
+        mmbak.execute(db_path(), f"UPDATE {table} SET {col} = ?", (evil,))
+    # uids are free text in an uploaded file too.
+    mmbak.execute(db_path(), "UPDATE ZCATEGORY SET uid = ? WHERE uid = 'c-food-out'", ('"><img src=y>',))
+    page = client.get("/editor/transactions").get_data(as_text=True)
+    boxes = run_page(page, """
+        const root = find('#bulk-cat-root'), sub = element();
+        root.selectedOptions = [{ dataset: { type: '1' } }];
+        const boxes = [];
+        for (const field of ['assetUid', 'ctgUid']) {
+          find('#bulk-field').value = field;
+          onBulkFieldChange();
+          boxes.push(field === 'assetUid' ? find('#bulk-value-widgets').innerHTML : root.innerHTML);
+        }
+        populateSubSelect(sub, 1, 'c-food', null);
+        find('#add-type').value = '1';
+        populateAddCategory();
+        return [...boxes, sub.innerHTML, find('#add-root').innerHTML];""", {"#add-type": {"value": "1"}})
+    assert len(boxes) == 4
+    for box in boxes:
+        assert "<img" not in box and "&lt;img src=x" in box
+
+
 # -- the app ---------------------------------------------------------------------
 
 def run_app(client, test, locale="en-US", answers=()):

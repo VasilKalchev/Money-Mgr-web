@@ -823,16 +823,16 @@ function onBulkFieldChange() {
   const widgets = document.getElementById('bulk-value-widgets');
   if (field === 'assetUid') {
     let html = '<select id="bulk-value-select">';
-    for (const a of accountsData) html += `<option value="${a.uid}">${a.NIC_NAME}</option>`;
+    for (const a of accountsData) html += `<option value="${escapeHtml(a.uid)}">${escapeHtml(a.NIC_NAME)}</option>`;
     html += '</select>';
     widgets.innerHTML = html;
   } else if (field === 'ctgUid') {
     widgets.innerHTML = '<select id="bulk-cat-root"></select> <select id="bulk-cat-sub"></select>';
     const root = document.getElementById('bulk-cat-root');
     let html = '<optgroup label="Income">';
-    for (const r of categoryTrees[0]) html += `<option value="${r.uid}" data-type="0">${r.name}</option>`;
+    for (const r of categoryTrees[0]) html += `<option value="${escapeHtml(r.uid)}" data-type="0">${escapeHtml(r.name)}</option>`;
     html += '</optgroup><optgroup label="Expense">';
-    for (const r of categoryTrees[1]) html += `<option value="${r.uid}" data-type="1">${r.name}</option>`;
+    for (const r of categoryTrees[1]) html += `<option value="${escapeHtml(r.uid)}" data-type="1">${escapeHtml(r.name)}</option>`;
     html += '</optgroup>';
     root.innerHTML = html;
     function refreshBulkSub() {
@@ -1051,10 +1051,10 @@ function populateSubSelect(subSelect, treeType, rootUid, selectedUid) {
   const tree = categoryTrees[treeType] || [];
   const root = tree.find(r => r.uid === rootUid);
   const children = root ? root.children : [];
-  let html = `<option value="${rootUid}">(root category itself)</option>`;
+  let html = `<option value="${escapeHtml(rootUid)}">(root category itself)</option>`;
   for (const c of children) {
     const sel = c.uid === selectedUid ? 'selected' : '';
-    html += `<option value="${c.uid}" ${sel}>${c.name}</option>`;
+    html += `<option value="${escapeHtml(c.uid)}" ${sel}>${escapeHtml(c.name)}</option>`;
   }
   subSelect.innerHTML = html;
   if (children.some(c => c.uid === selectedUid)) {
@@ -1158,7 +1158,7 @@ function populateAddCategory() {
   const treeType = type === '0' ? 0 : 1;
   const tree = categoryTrees[treeType] || [];
   addRoot.dataset.type = treeType;
-  addRoot.innerHTML = tree.map(r => `<option value="${r.uid}">${r.name}</option>`).join('');
+  addRoot.innerHTML = tree.map(r => `<option value="${escapeHtml(r.uid)}">${escapeHtml(r.name)}</option>`).join('');
   populateSubSelect(addSub, treeType, addRoot.value, null);
 }
 addType.addEventListener('change', populateAddCategory);

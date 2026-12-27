@@ -40,7 +40,8 @@ user created.
   (`MMW_AUTH_HEADER`, honored only from `MMW_TRUSTED_PROXIES` addresses/CIDRs;
   unknown names get a password-less account) wins, else the Flask session
   (`user` + `ver`, which must match the user's `session_version`; bumping
-  it on password change/removal logs other sessions out). With no users at
+  it on a password change logs other sessions out, and it starts at a random
+  number, so a removed user's sessions don't fit a new user of that name). With no users at
   all, pages go to `/setup/account` to create the admin, which needs the
   setup code from `users.setup_code()` (kept in `app.json`, printed to the
   log at startup). Unauthenticated `/api/` calls get 401 JSON. Admin-only
@@ -81,6 +82,13 @@ Only `.mmbak` files whose `PRAGMA user_version` is in
 opened. `_require_db()` shows `unsupported_db.html` (409; JSON 409 for
 `/api/` routes) otherwise, and `get_db(readonly=False)` refuses too. Add a
 version only after checking its schema against `docs/MM_DB_SCHEMA.md`.
+Files with triggers, views or virtual tables, which Money Manager never
+makes, are refused the same way.
+
+These files come from outside, so don't trust them: open them with
+`dbstore.connect()`, which turns the file's triggers and views off and
+interrupts SQL after `SQL_SECONDS`, and escape their text in the pages
+(names and uids too).
 
 ## Database access pattern
 

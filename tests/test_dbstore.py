@@ -380,3 +380,36 @@ def test_exclusive_keeps_other_threads_out(store):
         assert not entered.wait(0.2)
     t.join(5)
     assert entered.is_set()
+
+
+# -- hostile files -----------------------------------------------------------------
+
+NEVER_ENDS = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+TRIGGER = f"CREATE TRIGGER evil AFTER UPDATE ON INOUTCOME BEGIN {NEVER_ENDS}; END"
+
+
+@pytest.mark.parametrize("sql", [TRIGGER, f"CREATE VIEW evil AS {NEVER_ENDS}",
+                                 "CREATE VIRTUAL TABLE evil USING fts5(x)"])
+def test_a_file_that_brings_its_own_code_is_refused(store, make_mmbak, sql):
+    staged = make_mmbak()
+    mmbak.execute(staged, sql)
+    with pytest.raises(UnsupportedDatabase, match="evil"):
+        store.install_db(staged, "manual", "MM.mmbak")
+    assert not store.db_exists()
+
+
+def test_a_trigger_that_got_in_does_not_run(make_mmbak, monkeypatch):
+    monkeypatch.setattr(dbstore, "SQL_SECONDS", 0.5)
+    path = make_mmbak()
+    mmbak.execute(path, TRIGGER)
+    con = dbstore.connect(path, readonly=False)
+    con.execute("UPDATE INOUTCOME SET ZCONTENT = 'x'")
+    con.close()
+
+
+def test_sql_that_takes_too_long_is_interrupted(make_mmbak, monkeypatch):
+    monkeypatch.setattr(dbstore, "SQL_SECONDS", 0.1)
+    con = dbstore.connect(make_mmbak())
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        con.execute(NEVER_ENDS).fetchone()
+    con.close()

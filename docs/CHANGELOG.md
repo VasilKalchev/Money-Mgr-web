@@ -70,6 +70,18 @@ Notable changes to Money Mgr web. The format follows
 - Two syncs started at once could overwrite each other's result. The second
   is now refused until the first is done.
 
+### Security
+
+- A crafted login link could lead to another site after the login.
+- A removed user's old sessions worked again once an account with the same
+  name was created.
+- Account and category names could run scripts in the editor.
+- Sync only uses a Drive folder you own. It took the newest one with the
+  right name, even one shared by somebody else.
+- A crafted database could hang the server for every user. Files with
+  triggers, views or virtual tables are refused, and slow queries are
+  interrupted.
+
 ## [1.3.0] - 2026-10-04
 
 ### Added

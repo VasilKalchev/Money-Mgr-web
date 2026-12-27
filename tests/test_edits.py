@@ -365,6 +365,13 @@ def test_upload_unsupported_keeps_current(client, make_mmbak):
     assert store.db_info()["name"] == "export.mmbak"
 
 
+def test_upload_with_a_trigger_keeps_current(client, make_mmbak):
+    path = make_mmbak()
+    mmbak.execute(path, "CREATE TRIGGER evil AFTER UPDATE ON INOUTCOME BEGIN SELECT 1; END")
+    upload(client, open(path, "rb").read())
+    assert dbstore.store_for("alice").db_info()["name"] == "export.mmbak"
+
+
 def test_upload_without_file(client):
     r = client.post("/db/upload", data={"csrf_token": "t"})
     assert r.status_code == 302

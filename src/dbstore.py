@@ -58,6 +58,10 @@ SUPPORTED_USER_VERSIONS = {19}
 REQUIRED_TABLES = {"INOUTCOME", "ASSETS", "ASSETGROUP", "ZCATEGORY", "CURRENCY", "ZETC", "FAVTRANSACTION", "BUDGET",
                    "BUDGET_AMOUNT"}
 
+# How long the SQL of one connection to a user's database may take (see
+# connect()). Everything MMW runs takes a few seconds at most.
+SQL_SECONDS = 30
+
 # States handed back to the app (uploaded to Drive or downloaded) kept as
 # candidate bases for the next sync; see Store.base_candidates().
 PUSHED_KEEP = 3
@@ -159,11 +163,26 @@ class UnsupportedDatabase(Exception):
     pass
 
 
+def connect(path, readonly=True):
+    """A connection to a Money Manager database. The file comes from outside,
+    so it's not trusted: its triggers and views are off (TEMP ones, MMW's own,
+    still work), and SQL still running SQL_SECONDS after this is interrupted
+    (sqlite3.OperationalError), or a file made to be slow would hold a server
+    thread for good."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True) if readonly else sqlite3.connect(path)
+    deadline = time.monotonic() + SQL_SECONDS
+    con.set_progress_handler(lambda: time.monotonic() > deadline, 100_000)
+    con.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+    con.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
+    con.setconfig(sqlite3.SQLITE_DBCONFIG_TRUSTED_SCHEMA, False)
+    return con
+
+
 def db_user_version(path):
     """(user_version, error) for the .mmbak at path. user_version is None
     when the file can't be read as SQLite; error then says why."""
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con = connect(path)
         try:
             return con.execute("PRAGMA user_version").fetchone()[0], None
         finally:
@@ -174,7 +193,8 @@ def db_user_version(path):
 
 def check_db_supported(path):
     """Raise UnsupportedDatabase unless path is a SQLite file whose
-    user_version is in SUPPORTED_USER_VERSIONS."""
+    user_version is in SUPPORTED_USER_VERSIONS, with nothing in it that runs
+    SQL of its own (see _check_schema_objects)."""
     version, err = db_user_version(path)
     if version is None:
         raise UnsupportedDatabase(f"Can't read this file as a SQLite database ({err}).")
@@ -183,6 +203,25 @@ def check_db_supported(path):
             f"Database schema version {version} isn't supported "
             f"(supported: {', '.join(str(v) for v in sorted(SUPPORTED_USER_VERSIONS))})."
         )
+    _check_schema_objects(path)
+
+
+def _check_schema_objects(path):
+    """Refuse triggers, views and virtual tables: Money Manager has none, and
+    they'd run code of the file's choosing inside MMW's own queries."""
+    try:
+        con = connect(path)
+        try:
+            found = con.execute("SELECT name FROM sqlite_master WHERE type NOT IN ('table', 'index') UNION ALL "
+                                "SELECT name FROM pragma_table_list WHERE schema = 'main' "
+                                "AND type IN ('view', 'virtual')").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise UnsupportedDatabase(f"Can't read this file as a SQLite database ({e}).") from e
+    if found:
+        raise UnsupportedDatabase("This isn't a Money Manager database (it has a trigger, view or virtual table: "
+                                  f"{str(found[0])[:60]}).")
 
 
 def check_db_file(path):
@@ -192,7 +231,7 @@ def check_db_file(path):
     check_db_supported(path)
     tables = set()
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con = connect(path)
         try:
             found = con.execute("PRAGMA quick_check(1)").fetchone()[0]
             tables.update(r[0].upper() for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
@@ -242,7 +281,7 @@ def _copy_atomic(src, dest):
 
 
 def _dump_lines(db_path):
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = connect(db_path)
     try:
         return [line + "\n" for line in con.iterdump()]
     finally:
@@ -623,7 +662,7 @@ _stores = {}
 
 def _transactions(path):
     """{uid: {column: value}} of a database's INOUTCOME rows."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = connect(path)
     try:
         cur = con.execute("SELECT * FROM INOUTCOME")
         cols = [d[0] for d in cur.description]

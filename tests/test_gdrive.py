@@ -210,7 +210,8 @@ def drive(connected, monkeypatch):
         d.requests.append((url, params, headers))
         assert headers["Authorization"] == "Bearer at"
         if url.endswith("/files") and "mimeType" in params["q"]:
-            return Resp(200, {"files": d.folders})
+            own = "'me' in owners" in params["q"]
+            return Resp(200, {"files": [f for f in d.folders if not own or f.get("mine", True)]})
         if url.endswith("/files"):
             return Resp(200, d.pages[len(d.requests_for_list()) - 1])
         fid = url.rsplit("/", 1)[1]
@@ -228,7 +229,16 @@ def snap(id_, name, md5=None):
 def test_find_folder(connected, drive):
     assert gdrive.find_folder(connected, "MoneyManager") == "folder1"
     drive.folders = []
-    with pytest.raises(GDriveError, match="No folder named"):
+    with pytest.raises(GDriveError, match="No folder of your own"):
+        gdrive.find_folder(connected, "MoneyManager")
+
+
+def test_find_folder_ignores_folders_others_shared(connected, drive):
+    theirs = {"id": "evil", "name": "MoneyManager", "mine": False}
+    drive.folders = [theirs, {"id": "folder1", "name": "MoneyManager"}]  # theirs is newer
+    assert gdrive.find_folder(connected, "MoneyManager") == "folder1"
+    drive.folders = [theirs]
+    with pytest.raises(GDriveError, match="shared by others"):
         gdrive.find_folder(connected, "MoneyManager")
 
 

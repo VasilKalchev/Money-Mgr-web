@@ -266,7 +266,7 @@ def _finish(store, pending, p, res):
     try:
         try:
             p.write(res, merged)
-            check = sqlite3.connect(merged)
+            check = dbstore.connect(merged)
             try:
                 ok = check.execute("PRAGMA integrity_check").fetchone()[0]
             finally:
