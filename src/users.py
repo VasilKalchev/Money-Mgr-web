@@ -125,6 +125,15 @@ def set_password(name, password):
     dbstore.update_app_config(change)
 
 
+def end_sessions(name):
+    """Log the user's every session out."""
+    def change(cfg):
+        u = cfg["users"][name]
+        u["session_version"] = u.get("session_version", 1) + 1
+
+    dbstore.update_app_config(change)
+
+
 def set_admin(name, admin):
     def change(cfg):
         users = cfg["users"]
@@ -152,7 +161,12 @@ def remove(name):
     if os.path.exists(src):
         dest_dir = os.path.join(dbstore.USERS_DIR, ".removed")
         os.makedirs(dest_dir, exist_ok=True)
-        shutil.move(src, os.path.join(dest_dir, f"{name}-{datetime.now():%Y%m%d_%H%M%S}"))
+        dest = os.path.join(dest_dir, f"{name}-{datetime.now():%Y%m%d_%H%M%S}")
+        shutil.move(src, dest)
+        # The books are kept; the key to their Google Drive isn't.
+        store = dbstore.Store(dest)
+        if store.load_config().get("gdrive"):
+            store.save_config({"gdrive": {}})
 
 
 def verify(name, password):
@@ -161,7 +175,7 @@ def verify(name, password):
     if u and u.get("password_hash") and check_password_hash(u["password_hash"], password):
         return u
     # Same cost either way, so timing doesn't reveal which names exist.
-    if not u:
+    if not (u and u.get("password_hash")):
         check_password_hash(_DUMMY_HASH, password)
     return None
 

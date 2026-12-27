@@ -119,9 +119,13 @@ def _save_json(path, data):
     Google credentials)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=1)
-    _replace(tmp, path)  # mkstemp already created it 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1)
+        _replace(tmp, path)  # mkstemp already created it 0600
+    except BaseException:
+        _remove(tmp)
+        raise
 
 
 def load_app_config():
@@ -280,6 +284,13 @@ def _copy_atomic(src, dest):
         raise
 
 
+def _private(path):
+    """Owner only, for what holds the books, made empty here if it isn't
+    there yet so that it's never anyone else's to read."""
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+    os.chmod(path, 0o600)
+
+
 def _dump_lines(db_path):
     con = connect(db_path)
     try:
@@ -397,6 +408,7 @@ class Store:
         if os.path.isfile(self.changes_path):
             return
         os.makedirs(self.root, exist_ok=True)
+        _private(self.changes_path)
         con = sqlite3.connect(self.changes_path)
         try:
             con.execute(f"CREATE TABLE IF NOT EXISTS {CHANGES_TABLE} (uid TEXT PRIMARY KEY, changed INTEGER NOT NULL)")
@@ -605,6 +617,7 @@ class Store:
                 text = "".join(diff) or f"No changes since {os.path.basename(prev_dir)}.\n"
             except sqlite3.Error as e:
                 text = f"Diff unavailable ({e}).\n"
+        _private(diff_path)
         with open(diff_path, "w") as f:
             f.write(text)
 
@@ -629,11 +642,15 @@ class Store:
             while os.path.exists(archive_dir):
                 archive_dir = os.path.join(self.backup_dir, f"{stamp}_{suffix}")
                 suffix += 1
-            os.makedirs(archive_dir)
+            os.makedirs(self.backup_dir, exist_ok=True)
+            os.chmod(self.backup_dir, 0o700)
+            os.makedirs(archive_dir, mode=0o700)
 
             dest = os.path.join(archive_dir, os.path.basename(self.db_path))
+            _private(dest)
             copy_db(self.db_path, dest)
             for name, path in (extra or {}).items():
+                _private(os.path.join(archive_dir, name))
                 shutil.copyfile(path, os.path.join(archive_dir, name))
             if self.backup_settings()["diff"]:
                 self._write_diff(os.path.join(archive_dir, "diff.txt"), prev_dir, dest)

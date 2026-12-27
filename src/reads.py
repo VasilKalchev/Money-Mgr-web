@@ -13,6 +13,8 @@ change log attached as "mmw" (app.get_db() does that, see
 dbstore.Store._stamp_changes), and returns sqlite3.Row rows, or plain lists
 and dicts. Like edits.py, this module doesn't import Flask.
 """
+from decimal import ROUND_HALF_UP, Decimal
+
 from dbstore import CHANGES_TABLE
 
 
@@ -96,6 +98,12 @@ def get_bookmarks(con):
         FROM FAVTRANSACTION WHERE IFNULL(IS_DEL, 0) = 0
         ORDER BY ORDERSEQ, USETIME DESC
     """)
+
+
+def round_money(x, decimals):
+    """x to decimals places, halves away from zero on the float's own value,
+    as SQLite's ROUND does (sums() uses it) and unlike round()."""
+    return float(Decimal(x).quantize(Decimal(1).scaleb(-decimals), ROUND_HALF_UP))
 
 
 def get_settings(con):
@@ -223,21 +231,22 @@ def category_path(lookup, uid):
 
 
 def get_category_totals(con):
-    """{category uid: [(account currency ISO or "?", total, rows), ...]} over
+    """{(category uid, tree): [(account currency ISO or "?", total, rows), ...]} over
     live transactions, one entry per currency since amounts are never
     converted between currencies."""
     totals = {}
     for r in _rows(con, """
-        SELECT c.uid, acu.ISO AS currency_iso,
+        SELECT c.uid, c.TYPE, acu.ISO AS currency_iso,
                ROUND(SUM(i.AMOUNT_ACCOUNT), 2) AS total, COUNT(i.uid) AS rows
         FROM ZCATEGORY c
         JOIN INOUTCOME i ON i.ctgUid = c.uid AND i.IS_DEL = 0
+             AND c.TYPE = (CASE WHEN i.DO_TYPE = '0' THEN 0 ELSE 1 END)
         LEFT JOIN ASSETS a ON a.uid = i.assetUid
         LEFT JOIN CURRENCY acu ON acu.uid = a.currencyUid
-        GROUP BY c.uid, acu.ISO
+        GROUP BY c.uid, c.TYPE, acu.ISO
         ORDER BY acu.ISO
     """):
-        totals.setdefault(r["uid"], []).append((r["currency_iso"] or "?", r["total"], r["rows"]))
+        totals.setdefault((r["uid"], r["TYPE"]), []).append((r["currency_iso"] or "?", r["total"], r["rows"]))
     return totals
 
 
@@ -288,11 +297,20 @@ def parse_transaction_filters(con, args):
     if show_mirror not in ("hide", "show", "only"):
         show_mirror = "hide"
 
-    # A selected root category also pulls in all of its children, in either tree.
-    expanded_category_uids = set(category_uids) | set(category_only_uids)
-    if category_uids:
-        roots = [r for t in (0, 1) for r in build_category_tree(con, t) if r["uid"] in category_uids]
-        expanded_category_uids.update(c["uid"] for r in roots for c in r["children"])
+    # A selected root category also pulls in all of its children. A uid can be
+    # in both trees: "0:uid" (income) or "1:uid" (expense) names one of them,
+    # a bare uid both.
+    picked = {}  # tree (None for both): uids
+    if category_uids or category_only_uids:
+        trees = {t: {r["uid"]: r for r in build_category_tree(con, t)} for t in (0, 1)}
+        for value, with_children in ([(v, True) for v in category_uids]
+                                     + [(v, False) for v in category_only_uids]):
+            head, _, tail = value.partition(":")
+            tree, uid = (int(head), tail) if head in ("0", "1") and tail else (None, value)
+            picked.setdefault(tree, set()).add(uid)
+            if with_children:
+                for t in (0, 1) if tree is None else (tree,):
+                    picked.setdefault(tree, set()).update(c["uid"] for c in trees[t].get(uid, {}).get("children", []))
 
     # Named filter clauses, so per-facet counts (transaction_facets()) can
     # recompute with any one of them left out (e.g. "how many deleted rows
@@ -302,9 +320,15 @@ def parse_transaction_filters(con, args):
     if account_uids:
         placeholders = ",".join("?" for _ in account_uids)
         filter_specs.append(("account", f"i.assetUid IN ({placeholders})", list(account_uids)))
-    if expanded_category_uids:
-        placeholders = ",".join("?" for _ in expanded_category_uids)
-        filter_specs.append(("category", f"i.ctgUid IN ({placeholders})", list(expanded_category_uids)))
+    if picked:
+        clauses, values = [], []
+        for tree, uids in picked.items():
+            clause = f"i.ctgUid IN ({','.join('?' for _ in uids)})"
+            if tree is not None:
+                clause = f"({clause} AND (CASE WHEN i.DO_TYPE = '0' THEN 0 ELSE 1 END) = {tree})"
+            clauses.append(clause)
+            values.extend(uids)
+        filter_specs.append(("category", f"({' OR '.join(clauses)})", values))
     if do_types:
         placeholders = ",".join("?" for _ in do_types)
         filter_specs.append(("type", f"i.DO_TYPE IN ({placeholders})", list(do_types)))
@@ -407,8 +431,8 @@ def transaction_facets(con, f):
 
     {deleted, mirror: n, note, description: {"yes": n, "no": n},
      account: {account uid: n}, type: {DO_TYPE: n},
-     category: {category uid: n, a root's including its children's},
-     category_own: {category uid: n, its own rows only}}
+     category: {"tree:uid": n, a root's including its children's},
+     category_own: {"tree:uid": n, its own rows only}}
     """
     def count(exclude, condition):
         where, params = f["build_where"](exclude=exclude)
@@ -419,12 +443,12 @@ def transaction_facets(con, f):
         return {r["k"]: r["n"] for r in _rows(
             con, f"SELECT {column} AS k, COUNT(*) AS n FROM INOUTCOME i WHERE {where} GROUP BY {column}", params)}
 
-    category_own = count_by("category", "i.ctgUid")
+    category_own = count_by("category", "(CASE WHEN i.DO_TYPE = '0' THEN '0:' ELSE '1:' END) || i.ctgUid")
     category = dict(category_own)
     for t in (0, 1):
         for r in build_category_tree(con, t):
-            category[r["uid"]] = category_own.get(r["uid"], 0) + sum(
-                category_own.get(c["uid"], 0) for c in r["children"])
+            category[f"{t}:{r['uid']}"] = category_own.get(f"{t}:{r['uid']}", 0) + sum(
+                category_own.get(f"{t}:{c['uid']}", 0) for c in r["children"])
     return {
         "deleted": count("show_deleted", "i.IS_DEL <> 0"),
         "mirror": count("show_mirror", "i.DO_TYPE = '4'"),
@@ -577,7 +601,7 @@ def group_stats(con, f, seconds=60):
     rows = _rows(con, f"""
         SELECT i.assetUid AS account, CAST(i.ZDATE AS INTEGER) AS t
         FROM INOUTCOME i WHERE {where}
-        ORDER BY t ASC
+        ORDER BY account, t
     """, params)
 
     group_count = 0

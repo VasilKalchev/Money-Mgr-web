@@ -43,4 +43,6 @@ HEALTHCHECK --interval=2m --timeout=5s --start-period=20s \
 # Starts as root to fix /config's owner, then drops to PUID:PGID.
 ENTRYPOINT ["mmw-entrypoint"]
 # One worker: the first-write backup guard and sqlite writes are per-process.
-CMD ["gunicorn", "--bind", "0.0.0.0:5732", "--workers", "1", "--threads", "4", "--timeout", "120", "app:app"]
+# The access log leaves query strings out: Google's sign-in code comes in one.
+CMD ["gunicorn", "--bind", "0.0.0.0:5732", "--workers", "1", "--threads", "4", "--timeout", "120", \
+     "--access-logfile", "-", "--access-logformat", "%(h)s %(m)s %(U)s %(s)s %(M)sms", "app:app"]

@@ -369,10 +369,10 @@ def test_patch_transfer_accounts(api):
         assert api.patch(f"transactions/{t['uid']}", bad).status_code == 400
     assert api.patch("transactions/t1", {"to_account": "a2"}).status_code == 400  # not a transfer
 
-    # The receiving side moves to a2 (USD): the mirror's amount stays, restated.
+    # The receiving side moves to a2 (USD): the mirror's amount is converted.
     m = api.patch(f"transactions/{t['uid']}", {"to_account": "a2"}).get_json()["mirror"]
-    assert (m["account_uid"], m["to_account_uid"], m["amount"]) == ("a2", "a1", 9)
-    assert row(m["uid"])["ZMONEY"] == "8.1"
+    assert (m["account_uid"], m["to_account_uid"], m["amount"]) == ("a2", "a1", 10)
+    assert row(m["uid"])["ZMONEY"] == "9.0"
     assert row(t["uid"])["toAssetUid"] == "a2"
 
     # From the mirror: its own account is the receiving one, to_account the sender.
@@ -381,7 +381,7 @@ def test_patch_transfer_accounts(api):
     assert (r["mirror"]["account_uid"], r["mirror"]["to_account_uid"]) == ("a2", "a3")
     fee = mmbak.query(db_path(), "SELECT * FROM INOUTCOME WHERE txUidFee = ? AND DO_TYPE = '1'",
                       (row(t["uid"])["txUidFee"],))[0]
-    assert (fee["assetUid"], fee["AMOUNT_ACCOUNT"], fee["ZMONEY"]) == ("a2", 1, "0.9")  # moved with the sender
+    assert (fee["assetUid"], fee["AMOUNT_ACCOUNT"], fee["ZMONEY"]) == ("a2", 1.11, "1.0")  # moved with the sender
 
     # A swap in one go is fine.
     r = api.patch(f"transactions/{t['uid']}", {"account": "a3", "to_account": "a2"}).get_json()
@@ -571,9 +571,11 @@ def test_delete_transfer_takes_its_other_leg_and_fee(api):
 
 
 def test_moving_account_restates_main_currency_amount(api):
-    api.patch("transactions/t1", {"account": "a2"})  # EUR 1.0 -> USD 0.9, amount 10
+    api.patch("transactions/t1", {"account": "a2"})  # EUR 10 -> USD 11.11 at 0.9
     db = row("t1")
-    assert db["AMOUNT_ACCOUNT"] == 10 and float(db["ZMONEY"]) == pytest.approx(9.0)
+    assert db["AMOUNT_ACCOUNT"] == 11.11 and float(db["ZMONEY"]) == pytest.approx(10.0)
+    # What was entered stays: 10 EUR.
+    assert (db["currencyUid"], float(db["IN_ZMONEY"])) == ("cur-eur", 10)
 
 
 def test_writes_take_the_first_write_backup(api):

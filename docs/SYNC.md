@@ -81,7 +81,7 @@ file alongside. A snapshot that changes nothing is applied right away.
   (`dbsync.push()`). Nothing new on Drive but
   local changes: push them. `replace=1` installs the snapshot instead.
 - Manual (`/db/sync/upload` -> `dbsync.sync_file()`); the result comes
-  back to the app via `/db/download`.
+  back to the app via `POST /db/download`.
 - Every pushed or downloaded state is kept in `sync/pushed/` as another
   base candidate: if the user restored it in the app, the app's next
   backup descends from it. `merge.choose_base()` picks the closest
@@ -101,14 +101,17 @@ file alongside. A snapshot that changes nothing is applied right away.
   both, the merge is two-way (every differing row is a conflict).
 - `Store.unsynced()`: the working db has changes the app (Drive) lacks.
 - Columns that hold one value between them (`merge.COLUMN_GROUPS`:
-  `WDATE` + `ZDATE`) merge as a unit: both come from the same side, and a
-  conflict covers the whole group.
+  `WDATE` + `ZDATE`, and the amount with its currency and account) merge
+  as a unit: all come from the same side, and a conflict covers the whole
+  group. A merge that would leave a transfer's legs disagreeing is a
+  problem to settle (`transfer_mismatch`).
 - MMW's change times: a synced row keeps the app's `UTIME`, which can be
   from before the sync, so `changes.sqlite` (beside the user's `db/`)
   records when MMW saw each transaction change. An install stamps
   every row that differs between the working db and the one replacing it
   (sync, replace, upload), and `app.write_db()` stamps the rows an edit
-  writes. The API's `updated_ms`/`updated_since` read it, falling back to
+  writes, holding an exclusive lock from before the stamp to the commit so
+  that no read falls between them. The API's `updated_ms`/`updated_since` read it, falling back to
   `UTIME`. It lives outside the MM file, so it never reaches the app.
 
 ## OAuth

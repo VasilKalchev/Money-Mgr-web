@@ -51,7 +51,9 @@ SOFT_DELETE_TABLES = {TX, "ZCATEGORY", "ASSETS"}
 # timestamp days apart. If both sides changed the group differently, every
 # column in it that differs is in the one conflict, so a decision takes the
 # whole group from one side.
-COLUMN_GROUPS = {TX: [("WDATE", "ZDATE")]}
+# The same for the amount: one side's number with the other's account or
+# entered currency states something neither side did.
+COLUMN_GROUPS = {TX: [("WDATE", "ZDATE"), ("AMOUNT_ACCOUNT", "IN_ZMONEY", "ZMONEY", "currencyUid", "assetUid")]}
 # Columns that tie a transfer's two legs and its fee row together.
 TX_LINK_COLUMNS = ("txUidTrans", "txUidFee")
 DUPLICATE_THRESHOLD = 6.5
@@ -655,6 +657,9 @@ def _reference_issues(cols, tables):
         at an account, category (in its tree) or currency that isn't there
     transfer: a live transfer doesn't have exactly one outgoing and one
         incoming leg (key is the txUidTrans value)
+    transfer_mismatch: a live transfer's legs disagree on the date, on the
+        accounts (each names the other) or, within one currency, on the
+        amount (value: which of those)
     account_currency / account_group: an account's currency or group is
         missing
     category_parent: a subcategory's parent is missing from its tree
@@ -680,7 +685,11 @@ def _reference_issues(cols, tables):
 
     names = ("DO_TYPE", "IS_DEL", "assetUid", "toAssetUid", "ctgUid", "currencyUid", "txUidTrans")
     itype, idel, iasset, ito, ictg, icur, itrans = ix(TX, *names)
-    legs = defaultdict(list)
+    legs, pairs = defaultdict(list), defaultdict(dict)
+    iwdate, iamount = ix(TX, "WDATE", "AMOUNT_ACCOUNT")
+    iauid, iacur = ix("ASSETS", "uid", "currencyUid")
+    account_currency = ({row[iauid]: row[iacur] for row in tables.get("ASSETS", {}).values()}
+                        if None not in (iauid, iacur) else {})
     for k, row in tables.get(TX, {}).items():
         if itype is None or (idel is not None and _truthy(row[idel])):
             continue
@@ -696,9 +705,25 @@ def _reference_issues(cols, tables):
             out.add(("currency", TX, k, row[icur]))
         if itrans is not None and t in ("3", "4") and not _blank(row[itrans]):
             legs[row[itrans]].append(t)
+            pairs[row[itrans]][t] = row
     for trans, types in legs.items():
         if sorted(types) != ["3", "4"]:
             out.add(("transfer", TX, (trans,), tuple(sorted(types))))
+            continue
+        a, b = pairs[trans]["3"], pairs[trans]["4"]
+        differ = []
+        if iwdate is not None and a[iwdate] != b[iwdate]:
+            differ.append("date")
+        if None not in (iasset, ito) and (a[iasset], a[ito]) != (b[ito], b[iasset]):
+            differ.append("accounts")
+        if None not in (iasset, iamount):
+            currency = account_currency.get(a[iasset])
+            amounts = _num(a[iamount]), _num(b[iamount])
+            if (currency and currency == account_currency.get(b[iasset]) and None not in amounts
+                    and abs(amounts[0] - amounts[1]) >= 0.005):
+                differ.append("amount")
+        if differ:
+            out.add(("transfer_mismatch", TX, (trans,), tuple(differ)))
 
     icur, igrp = ix("ASSETS", "currencyUid", "groupUid")
     for k, row in tables.get("ASSETS", {}).items():

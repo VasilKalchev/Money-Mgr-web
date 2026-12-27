@@ -29,29 +29,29 @@
         <div class="check-dropdown-group">Income</div>
         {% for r in category_trees[0] %}
         {% if r.children %}
-        <label class="check-dropdown-root" title="Click to cycle: with subcategories &rarr; this category only &rarr; off"><input type="checkbox" class="tri-state" value="{{ r.uid }}"
-          {%- if r.uid in filters.category_only %} name="category_only" data-state="only" checked
-          {%- elif r.uid in filters.category %} name="category" data-state="all" checked
-          {%- else %} name="category" data-state="off"{% endif %}> {{ r.name }}<span class="tri-state-only"> (only)</span> &mdash; <span class="tri-state-count" data-all="{{ category_counts.get(r.uid, 0) }}" data-only="{{ category_counts_own.get(r.uid, 0) }}">{{ category_counts_own.get(r.uid, 0) if r.uid in filters.category_only else category_counts.get(r.uid, 0) }}</span></label>
+        <label class="check-dropdown-root" title="Click to cycle: with subcategories &rarr; this category only &rarr; off"><input type="checkbox" class="tri-state" value="0:{{ r.uid }}"
+          {%- if picked('0', r.uid, filters.category_only) %} name="category_only" data-state="only" checked
+          {%- elif picked('0', r.uid, filters.category) %} name="category" data-state="all" checked
+          {%- else %} name="category" data-state="off"{% endif %}> {{ r.name }}<span class="tri-state-only"> (only)</span> &mdash; <span class="tri-state-count" data-all="{{ category_counts.get('0:' ~ r.uid, 0) }}" data-only="{{ category_counts_own.get('0:' ~ r.uid, 0) }}">{{ category_counts_own.get('0:' ~ r.uid, 0) if picked('0', r.uid, filters.category_only) else category_counts.get('0:' ~ r.uid, 0) }}</span></label>
         {% else %}
-        <label><input type="checkbox" name="category" value="{{ r.uid }}" {{ 'checked' if r.uid in filters.category }}> {{ r.name }} &mdash; {{ category_counts.get(r.uid, 0) }}</label>
+        <label><input type="checkbox" name="category" value="0:{{ r.uid }}" {{ 'checked' if picked('0', r.uid, filters.category) }}> {{ r.name }} &mdash; {{ category_counts.get('0:' ~ r.uid, 0) }}</label>
         {% endif %}
         {% for c in r.children %}
-        <label class="check-dropdown-child"><input type="checkbox" name="category" value="{{ c.uid }}" {{ 'checked' if c.uid in filters.category }}> {{ c.name }} &mdash; {{ category_counts.get(c.uid, 0) }}</label>
+        <label class="check-dropdown-child"><input type="checkbox" name="category" value="0:{{ c.uid }}" {{ 'checked' if picked('0', c.uid, filters.category) }}> {{ c.name }} &mdash; {{ category_counts.get('0:' ~ c.uid, 0) }}</label>
         {% endfor %}
         {% endfor %}
         <div class="check-dropdown-group">Expense</div>
         {% for r in category_trees[1] %}
         {% if r.children %}
-        <label class="check-dropdown-root" title="Click to cycle: with subcategories &rarr; this category only &rarr; off"><input type="checkbox" class="tri-state" value="{{ r.uid }}"
-          {%- if r.uid in filters.category_only %} name="category_only" data-state="only" checked
-          {%- elif r.uid in filters.category %} name="category" data-state="all" checked
-          {%- else %} name="category" data-state="off"{% endif %}> {{ r.name }}<span class="tri-state-only"> (only)</span> &mdash; <span class="tri-state-count" data-all="{{ category_counts.get(r.uid, 0) }}" data-only="{{ category_counts_own.get(r.uid, 0) }}">{{ category_counts_own.get(r.uid, 0) if r.uid in filters.category_only else category_counts.get(r.uid, 0) }}</span></label>
+        <label class="check-dropdown-root" title="Click to cycle: with subcategories &rarr; this category only &rarr; off"><input type="checkbox" class="tri-state" value="1:{{ r.uid }}"
+          {%- if picked('1', r.uid, filters.category_only) %} name="category_only" data-state="only" checked
+          {%- elif picked('1', r.uid, filters.category) %} name="category" data-state="all" checked
+          {%- else %} name="category" data-state="off"{% endif %}> {{ r.name }}<span class="tri-state-only"> (only)</span> &mdash; <span class="tri-state-count" data-all="{{ category_counts.get('1:' ~ r.uid, 0) }}" data-only="{{ category_counts_own.get('1:' ~ r.uid, 0) }}">{{ category_counts_own.get('1:' ~ r.uid, 0) if picked('1', r.uid, filters.category_only) else category_counts.get('1:' ~ r.uid, 0) }}</span></label>
         {% else %}
-        <label><input type="checkbox" name="category" value="{{ r.uid }}" {{ 'checked' if r.uid in filters.category }}> {{ r.name }} &mdash; {{ category_counts.get(r.uid, 0) }}</label>
+        <label><input type="checkbox" name="category" value="1:{{ r.uid }}" {{ 'checked' if picked('1', r.uid, filters.category) }}> {{ r.name }} &mdash; {{ category_counts.get('1:' ~ r.uid, 0) }}</label>
         {% endif %}
         {% for c in r.children %}
-        <label class="check-dropdown-child"><input type="checkbox" name="category" value="{{ c.uid }}" {{ 'checked' if c.uid in filters.category }}> {{ c.name }} &mdash; {{ category_counts.get(c.uid, 0) }}</label>
+        <label class="check-dropdown-child"><input type="checkbox" name="category" value="1:{{ c.uid }}" {{ 'checked' if picked('1', c.uid, filters.category) }}> {{ c.name }} &mdash; {{ category_counts.get('1:' ~ c.uid, 0) }}</label>
         {% endfor %}
         {% endfor %}
       </div>

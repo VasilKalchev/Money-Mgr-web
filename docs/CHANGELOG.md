@@ -7,6 +7,14 @@ Notable changes to Money Mgr web. The format follows
 
 ### Added
 
+- A log of failed logins, refused tokens, user and token changes and sync
+  results (`MMW_LOG_LEVEL`, default `INFO`), and an access log without
+  query strings.
+- API: a create takes its own `uid`, so sending it twice adds it once.
+- API: `PATCH /transactions/{uid}` adds, changes and removes a transfer's
+  fee.
+- "Log out everywhere" in Settings.
+
 - API: `POST /transactions` adds up to 1000 transactions in one request,
   sent as `{"transactions": [...]}`, in order and all or nothing, so the
   lines of a split payment are never half written. A refusal lists every
@@ -36,6 +44,24 @@ Notable changes to Money Mgr web. The format follows
   throttled like failed logins. A locked-out login now answers 429.
 
 ### Fixed
+
+- Moving a transaction to an account in another currency kept the number
+  (100 EUR became 100 USD). The amount is now converted with the rates.
+- A date such as `2024-1-5` sent to the API was stored as written and broke
+  date filters and order.
+- `updated_since` could miss a change written while the client was reading.
+- Categories used by both income and expense counted rows twice on the
+  categories page, and filtering by one found the other's rows. The API's
+  `category` filter takes `0:uid` or `1:uid` to name one.
+- A merge could leave a transfer's two legs with different amounts, dates
+  or accounts, or take an amount from one side and its account from the
+  other. These are now conflicts or problems to settle in the review.
+- Odd input (huge numbers, wrong types, dates at the ends of time) caused
+  500 errors, and `true` or `"1_000"` passed as amounts.
+- Errors under `/api/` were web pages. They are JSON now.
+- A Google Drive download cut off halfway, or a broken sign-in reply,
+  crashed the sync.
+- A transfer's default received amount uses the currency's decimals.
 
 - The editor read a typed amount as if every number format had a decimal
   point: with a decimal comma (German, Bulgarian, French, Swedish) 12,75
@@ -72,6 +98,15 @@ Notable changes to Money Mgr web. The format follows
 
 ### Security
 
+- API: `POST /transactions` refuses unknown fields.
+- API request bodies are limited to 8 MB.
+- Behind a login proxy, the first account needs the setup code like any
+  first account.
+- The Google sign-in callback requires the state.
+- Downloading the database is a POST, so another site's link can't do it.
+- New backups, diffs and the change log are readable by their owner only.
+- Removing a user deletes their Google Drive credentials. Their data is
+  still moved to `users/.removed/`.
 - A crafted login link could lead to another site after the login.
 - A removed user's old sessions worked again once an account with the same
   name was created.

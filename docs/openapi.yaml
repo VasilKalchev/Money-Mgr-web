@@ -36,7 +36,8 @@ info:
     Every response is JSON with `"ok": true`, or `"ok": false` and an
     `error` message. Dates are `YYYY-MM-DD` and times `HH:MM:SS`, in the
     server's local time zone (`time_zone` in `/status`), like the app's own.
-    Amounts are numbers.
+    Amounts are numbers. This holds for every refusal, a 500 included, and a
+    body over 8 MB is a 413. A written amount is at most 1e12.
 
     ## Writes and sync
 
@@ -214,11 +215,14 @@ paths:
           schema: {type: array, items: {type: string}}
         - name: category
           in: query
-          description: Category uid. A root category includes its children.
+          description: |
+            Category uid. A root category includes its children. The same uid
+            can be an income and an expense category: `0:uid` names the income
+            one, `1:uid` the expense one, a bare uid both.
           schema: {type: array, items: {type: string}}
         - name: category_only
           in: query
-          description: Root category uid, without its children.
+          description: Root category uid, without its children. Takes `0:` and `1:` as `category` does.
           schema: {type: array, items: {type: string}}
         - name: type
           in: query
@@ -529,6 +533,11 @@ paths:
         amount, and the entered amount by the same ratio unless
         `entered_amount` is given. Only income and expense have a category.
 
+        Moving to an account in another currency without an `amount` converts
+        it with the currencies' rates, and the entered amount stays as it was
+        (400 if a rate is missing). With an `amount`, in the new currency, the
+        entered amount is that too, unless it was in a third currency.
+
         `type` changes between `income` and `expense` (with a `category`
         from the new tree) and between `balance_increase` and
         `balance_decrease`; the uid stays.
@@ -805,6 +814,7 @@ components:
     NewTransaction:
       type: object
       required: [type, account, amount]
+      additionalProperties: false
       properties:
         type:
           description: A name or a code (as a string), except the transfer mirror.
@@ -850,8 +860,25 @@ components:
         to_amount:
           description: |
             Transfers only: more than 0, the amount that arrived, in the
-            destination account's currency.
+            destination account's currency. Without it, `amount` converted with
+            the currencies' rates (refused if a rate is missing).
           type: [number, string]
+        fee:
+          description: |
+            Transfers only: a fee in the sending account's currency, added as
+            an expense on that account. 0 means none.
+          type: [number, string]
+        fee_category:
+          type: string
+          description: The fee's category, from the expense tree. Needed with `fee`.
+        fee_note: {type: string}
+        uid:
+          type: string
+          format: uuid
+          description: |
+            Your own uid for the transaction, a UUID in lower case (of the
+            sending row for a transfer). Sending the same create again is then
+            a 409 instead of a second transaction.
 
     TransactionChanges:
       minProperties: 1
@@ -901,6 +928,14 @@ components:
             On the sending row of a transfer: 0 or more, the mirror's amount,
             in the destination account's currency.
           type: [number, string]
+        fee:
+          description: |
+            Transfers only: add or change the fee, in the sending account's
+            currency; 0 removes it.
+          type: [number, string]
+        fee_category:
+          type: string
+          description: Only with `fee`. Needed for a new fee.
         expect: {$ref: "#/components/schemas/Expect"}
 
     Expect:

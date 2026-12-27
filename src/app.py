@@ -3,6 +3,7 @@ import io
 import ipaddress
 import itertools
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta
 
 from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from werkzeug.datastructures import MultiDict
+from werkzeug.exceptions import HTTPException
 
 import dbstore
 import dbsync
@@ -32,6 +34,19 @@ app.config.update(
     SESSION_COOKIE_SECURE=os.environ.get("MMW_COOKIE_SECURE") == "1",
     PERMANENT_SESSION_LIFETIME=timedelta(days=30),
 )
+
+# What happened and to whom, on stderr (the container's log). Never passwords,
+# tokens, Google credentials or anything out of a database.
+log = logging.getLogger("mmw")
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(_handler)
+log.setLevel(os.environ.get("MMW_LOG_LEVEL", "INFO").upper())
+
+# The JSON routes' bodies are parsed in memory; MAX_CONTENT_LENGTH above is
+# for uploaded databases. 1000 batch operations are well under this.
+API_MAX_BYTES = 8 * 1024 * 1024
 
 # Reverse proxies in front of the app (MMW_TRUSTED_PROXIES: addresses/CIDRs).
 # Requests from them are trusted for X-Forwarded-For (the real client IP,
@@ -59,6 +74,8 @@ def _app_version():
 
 VERSION = _app_version()
 app.jinja_env.globals["app_version"] = VERSION
+# Whether a category filter names uid of tree (see reads.parse_transaction_filters).
+app.jinja_env.globals["picked"] = lambda tree, uid, values: uid in values or f"{tree}:{uid}" in values
 if AUTH_HEADER and not TRUSTED_PROXIES:
     print(f"MMW_AUTH_HEADER={AUTH_HEADER} is ignored: set MMW_TRUSTED_PROXIES to the proxy's address.", file=sys.stderr)
 
@@ -128,13 +145,16 @@ def write_db():
     with current_store().exclusive():
         con = get_db(readonly=False)
         try:
-            now = int(time.time() * 1000)
             con.create_function("mmw_now_ms", 0, lambda: now)
             for event in ("INSERT", "UPDATE"):
                 con.execute(f"CREATE TEMP TRIGGER mmw_stamp_{event.lower()} AFTER {event} ON main.INOUTCOME BEGIN "
                             f"INSERT OR REPLACE INTO {dbstore.CHANGES_TABLE} (uid, changed) "
                             f"VALUES (NEW.uid, mmw_now_ms()); END")
-            con.execute("BEGIN IMMEDIATE")
+            # Exclusive, and the time taken inside it: a read can't fall
+            # between this time and the commit, so a client that asks for
+            # changes since its last read misses none.
+            con.execute("BEGIN EXCLUSIVE")
+            now = int(time.time() * 1000)
             yield con
             con.commit()
         finally:
@@ -226,13 +246,15 @@ def _proxy_user():
     if not AUTH_HEADER or not _is_trusted_proxy(request.remote_addr):
         return None
     name = users.normalize(request.headers.get(AUTH_HEADER))
-    if not name:
+    # The first account is the admin's, made with the setup code.
+    if not name or not users.has_users():
         return None
     if not users.USERNAME_RE.match(name):
         abort(403, f"The username from {AUTH_HEADER} isn't valid here.")
     if not users.get(name):
         try:
             users.create(name, None)
+            log.info("account %r made for the proxy's user, from %s", name, client_ip())
         except users.UserError:
             pass  # created by a concurrent request
     return name
@@ -252,6 +274,12 @@ def _bearer_token():
 
 
 @app.before_request
+def _limit_api_body():
+    if _wants_json():
+        request.max_content_length = API_MAX_BYTES
+
+
+@app.before_request
 def _authenticate():
     """Work out who's asking (an API token on /api/v1/, else trusted proxy
     header, else the session) and send anyone else to the login page, or to
@@ -262,11 +290,13 @@ def _authenticate():
         ip = client_ip()
         wait = users.token_locked_out(ip)
         if wait:
+            log.warning("API token refused, too many invalid ones from %s", ip)
             return (jsonify(ok=False, error=f"Too many invalid API tokens. {_try_again(wait)}"),
                     429, {"Retry-After": str(wait)})
         found = users.user_for_token(token)
         if not found:
             users.record_token_failure(ip)
+            log.warning("invalid API token from %s", ip)
             return jsonify(ok=False, error="Invalid API token."), 401
         users.clear_token_failures(ip)
         g.user, _, g.token = found
@@ -376,6 +406,12 @@ def _safe_next(target):
     return url_for("index")
 
 
+def _who(name):
+    """A typed username for the log: only a real one, since a password gets
+    typed into that box now and then."""
+    return f"user {name!r}" if users.get(name) else "an unknown user"
+
+
 @app.route("/healthz")
 def healthz():
     """For the container's HEALTHCHECK: up, and the data folder is readable."""
@@ -407,6 +443,7 @@ def login():
         ip = client_ip()
         wait = users.locked_out(ip, name)
         if wait:
+            log.warning("login locked out: %s from %s", _who(name), ip)
             flash(f"Too many failed logins. {_try_again(wait)}", "error")
             return (render_template("login.html", mode="login", next=request.values.get("next", "")),
                     429, {"Retry-After": str(wait)})
@@ -415,6 +452,7 @@ def login():
             _login(name)
             return redirect(_safe_next(request.form.get("next")))
         users.record_failure(ip, name)
+        log.warning("failed login: %s from %s", _who(name), ip)
         flash("Wrong username or password.", "error")
     return render_template("login.html", mode="login", next=request.values.get("next", ""))
 
@@ -438,6 +476,7 @@ def first_account():
             return render_template("login.html", mode="first", next=""), 429, {"Retry-After": str(wait)}
         if not users.check_setup_code(request.form.get("setup_code")):
             users.record_failure(ip)
+            log.warning("wrong setup code from %s", ip)
             _log_setup_code()
             flash("Wrong setup code. It's printed in the app's log.", "error")
         elif request.form.get("password") != request.form.get("password2"):
@@ -459,6 +498,16 @@ def logout():
     return redirect(url_for("login"))
 
 
+@app.route("/account/logout-everywhere", methods=["POST"])
+def logout_everywhere():
+    """End every session of this user, this one too: logging out only drops
+    this browser's cookie, and a copy of it would go on working."""
+    users.end_sessions(g.user)
+    log.info("user %r logged out everywhere", g.user)
+    session.clear()
+    return redirect(url_for("login"))
+
+
 @app.route("/account/password", methods=["POST"])
 def change_password():
     u = users.get(g.user)
@@ -468,6 +517,7 @@ def change_password():
         flash(f"Too many wrong passwords. {_try_again(wait)}", "error")
     elif u.get("password_hash") and not users.verify(g.user, request.form.get("current", "")):
         users.record_failure(ip, g.user)
+        log.warning("wrong current password in a change of user %r's, from %s", g.user, ip)
         flash("The current password is wrong.", "error")
     elif request.form.get("password") != request.form.get("password2"):
         flash("The new passwords don't match.", "error")
@@ -477,6 +527,7 @@ def change_password():
         except users.UserError as e:
             flash(str(e), "error")
         else:
+            log.info("user %r changed their password", g.user)
             _login(g.user)  # keep this session, drop the others
             flash("Password changed. Other sessions were logged out.", "ok")
     return redirect(url_for("settings"))
@@ -497,6 +548,7 @@ def users_page():
         except users.UserError as e:
             flash(str(e), "error")
         else:
+            log.info("admin %r created user %r", g.user, name)
             flash(f"Created {name}. They set up their own database after logging in.", "ok")
         return redirect(url_for("users_page"))
     rows = []
@@ -520,16 +572,19 @@ def user_action(name, action):
             users.set_password(name, request.form.get("password", ""))
             if name == g.user and not g.via_proxy:
                 _login(name)
+            log.info("admin %r set the password of user %r", g.user, name)
             flash(f"Password for {name} set. Their other sessions were logged out.", "ok")
         elif action == "admin":
             if name == g.user:
                 raise users.UserError("You can't change your own admin rights.")
             users.set_admin(name, request.form.get("admin") == "1")
+            log.info("admin %r set admin=%s for user %r", g.user, request.form.get("admin") == "1", name)
             flash(f"{name} is {'now' if request.form.get('admin') == '1' else 'no longer'} an admin.", "ok")
         elif action == "remove":
             if name == g.user:
                 raise users.UserError("You can't remove yourself.")
             users.remove(name)
+            log.info("admin %r removed user %r", g.user, name)
             flash(f"Removed {name}. Their data was moved to users/.removed/ in the data folder.", "ok")
         else:
             abort(404)
@@ -545,7 +600,7 @@ def user_action(name, action):
 _NO_DB_EXEMPT_ENDPOINTS = {
     "static", "api_db_status", "settings", "backup_settings", "setup", "upload_db", "sync_db",
     "sync_upload", "sync_cancel", "gdrive_setup", "gdrive_callback", "gdrive_paste", "gdrive_disconnect",
-    "login", "first_account", "logout", "change_password", "users_page", "user_action", "healthz",
+    "login", "first_account", "logout", "logout_everywhere", "change_password", "users_page", "user_action", "healthz",
     "manifest", "service_worker", "create_api_token", "revoke_api_token", "v1_status",
 }
 
@@ -666,8 +721,10 @@ def _run_sync(fn, *args, **kwargs):
     try:
         result = fn(current_store(), *args, **kwargs)
     except (gdrive.GDriveError, UnsupportedDatabase, dbsync.SyncError) as e:
+        log.warning("sync of user %r failed (%s): %s", g.user, fn.__name__, e)
         flash(f"Sync failed: {e}", "error")
         return None
+    log.info("sync of user %r (%s): %s", g.user, fn.__name__, result.status)
     if result.message:
         flash(result.message, result.level)
     return result
@@ -683,10 +740,14 @@ def _sync_and_flash(replace=False):
     return _run_sync(dbsync.sync_gdrive, replace=replace)
 
 
-def _finish_gdrive_auth(code, state):
+def _finish_gdrive_auth(code, state, pasted=False):
+    """pasted: from the paste form, which may hold a bare code. The form is
+    CSRF-protected; the callback is a link anyone can make, so it needs the
+    state."""
     expected = session.pop("gdrive_state", None)
     redirect_uri = session.pop("gdrive_redirect_uri", None)
-    if not expected or not redirect_uri or (state is not None and state != expected):
+    wrong = state != expected and not (pasted and state is None)
+    if not expected or not redirect_uri or wrong:
         flash("That Google sign-in didn't match one started here. Please start again.", "error")
         return redirect(url_for("gdrive_setup"))
     try:
@@ -717,7 +778,7 @@ def gdrive_paste():
     except gdrive.GDriveError as e:
         flash(str(e), "error")
         return redirect(url_for("gdrive_setup"))
-    return _finish_gdrive_auth(code, state)
+    return _finish_gdrive_auth(code, state, pasted=True)
 
 
 @app.route("/db/sync", methods=["POST"])
@@ -780,7 +841,9 @@ def sync_replace():
     return _after_sync(_run_sync(dbsync.replace_with_incoming))
 
 
-@app.route("/db/download")
+# A POST: it records the database as handed back to the app, which a link on
+# another site mustn't be able to do.
+@app.route("/db/download", methods=["POST"])
 def download_db():
     """The working database as a .mmbak to restore in the app."""
     store = current_store()
@@ -866,6 +929,7 @@ def create_api_token():
     except users.UserError as e:
         flash(str(e), "error")
         return redirect(url_for("settings"))
+    log.info("user %r made a %s API token", g.user, "read-write" if request.form.get("write") == "1" else "read-only")
     return _render_settings(new_token=token)
 
 
@@ -876,6 +940,7 @@ def revoke_api_token(tid):
     except users.UserError as e:
         flash(str(e), "error")
     else:
+        log.info("user %r revoked an API token", g.user)
         flash("Token revoked.", "ok")
     return redirect(url_for("settings"))
 
@@ -1080,9 +1145,10 @@ def _api_error(e):
     return jsonify(ok=False, error=e.message, **getattr(e, "extra", {})), e.status
 
 
-@app.errorhandler(404)
-@app.errorhandler(405)
+@app.errorhandler(HTTPException)
 def _api_http_error(e):
+    """Under /api/ every refusal is JSON, a crash (500) included, which
+    Flask has logged by now."""
     if not _wants_json():
         return e
     resp = jsonify(ok=False, error=e.description)
@@ -1178,7 +1244,7 @@ def _in_main(r, currencies, decimals):
     """A reads._TX_SELECT row's amount in the main currency, rounded to its
     decimals, as the app adds up income and expense (see reads.sums())."""
     rate = currencies.get(r["account_currency_uid"], {}).get("rate", 1.0)
-    return round((_num_or_none(r["AMOUNT_ACCOUNT"]) or 0.0) * rate, decimals)
+    return reads.round_money((_num_or_none(r["AMOUNT_ACCOUNT"]) or 0.0) * rate, decimals)
 
 
 def _category_names(lookup, uid):
@@ -1268,11 +1334,18 @@ def _app_filters(con, **extra):
     return reads.parse_transaction_filters(con, args)
 
 
+# The years the date routes take: they count a day or a month past what's
+# asked, which the ends of datetime's own range can't.
+YEARS = range(2, 9999)
+
+
 def _check_dates(*names):
     for name in names:
         try:
-            datetime.strptime(request.args.get(name, ""), "%Y-%m-%d")
+            year = datetime.strptime(request.args.get(name, ""), "%Y-%m-%d").year
         except ValueError:
+            year = None
+        if year not in YEARS:
             raise ApiError(f"{name} must be a date (YYYY-MM-DD)")
 
 
@@ -1588,6 +1661,8 @@ def app_total():
     try:
         first = datetime.strptime(request.args.get("month", "") + "-01", "%Y-%m-%d")
     except ValueError:
+        first = None
+    if not first or first.year not in YEARS:
         raise ApiError("month must be YYYY-MM")
     last = (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
     before = first - timedelta(days=1)
@@ -1697,7 +1772,8 @@ def _type_code(value):
     return TX_TYPE_CODES.get(value, value) if isinstance(value, str) else None
 
 
-def _int_arg(name, default, lo, hi=None):
+def _int_arg(name, default, lo, hi=2**63 - 1):
+    """A whole number from lo to hi (SQLite's largest, unless given)."""
     raw = request.args.get(name, "")
     if raw == "":
         return default
@@ -1706,7 +1782,7 @@ def _int_arg(name, default, lo, hi=None):
     except ValueError:
         raise ApiError(f"{name} must be a whole number")
     if v < lo or (hi is not None and v > hi):
-        raise ApiError(f"{name} must be from {lo}" + (f" to {hi}" if hi is not None else " up"))
+        raise ApiError(f"{name} must be from {lo} to {hi}")
     return v
 
 
@@ -1787,7 +1863,14 @@ def _v1_apply_change(con, uid, change, lookups):
         data["type"] = _type_code(data["type"])
     if expect is not None:
         _v1_check_expect(con, uid, expect, lookups)
-    return edits.update_transaction(con, uid, data)
+    fee = {k: data.pop(k) for k in ("fee", "fee_category") if k in data}
+    if not fee:
+        return edits.update_transaction(con, uid, data)
+    if "fee" not in fee:
+        raise ApiError("give fee with fee_category")
+    mirror_uid = edits.update_transaction(con, uid, data) if data else reads.transfer_other_uid(con, uid)
+    edits.set_transfer_fee(con, uid, fee["fee"], fee.get("fee_category"))
+    return mirror_uid
 
 
 def _time_zone():
@@ -1904,6 +1987,9 @@ def _v1_add(con, data):
     transfer's other row's uid or None)."""
     if not isinstance(data, dict):
         raise ApiError("each transaction must be an object")
+    unknown = set(data) - edits.CREATE_FIELDS
+    if unknown:
+        raise ApiError(f"unknown field: {', '.join(sorted(unknown))}")
     data = dict(data)
     data["type"] = _type_code(data.get("type"))
     if data["type"] == "4":
@@ -2039,9 +2125,10 @@ def _v1_batch_op(con, op, lookups):
 
 def _v1_batch_status(errors):
     """The mixed batch's answer to failed operations: 400 if any was
-    invalid, else 412 if any expect wasn't met, else 404 (a uid not found)."""
+    invalid, else 412 if any expect wasn't met, else 409 if a create's uid is
+    taken, else 404 (a uid not found)."""
     statuses = {e["status"] for e in errors}
-    return 400 if 400 in statuses else 412 if 412 in statuses else 404
+    return next((s for s in (400, 412, 409) if s in statuses), 404)
 
 
 @app.route("/api/v1/transactions/batch", methods=["POST"])

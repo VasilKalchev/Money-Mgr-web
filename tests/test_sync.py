@@ -326,7 +326,7 @@ def test_replacing_upload_drops_a_pending_sync(client, store, export, make_mmbak
 def test_download(client, store):
     store.update_db_info(name="MMGF(1-2-26-101010).mmbak")
     patch(client, "t1", "ZCONTENT", "edited here")
-    r = client.get("/db/download")
+    r = client.post("/db/download", headers=client.csrf)
     assert r.status_code == 200
     name = re.search(r'filename="?([^";]+)', r.headers["Content-Disposition"]).group(1)
     assert re.fullmatch(r"MMGF\(\d+-\d+-\d\d-\d{6}\)\.mmbak", name) and name != "MMGF(1-2-26-101010).mmbak"
@@ -341,7 +341,7 @@ def test_backup_restored_from_a_download_merges_cleanly(client, store, tmp_path)
     app's next backup descends from the download, so edits made here
     before it don't conflict with it."""
     patch(client, "t1", "ZCONTENT", "first edit")
-    r = client.get("/db/download")
+    r = client.post("/db/download", headers=client.csrf)
     restored = str(tmp_path / "restored.mmbak")
     with open(restored, "wb") as f:
         f.write(r.get_data())
@@ -356,7 +356,7 @@ def test_backup_restored_from_a_download_merges_cleanly(client, store, tmp_path)
 
 def test_backup_not_restored_after_a_download_keeps_local_changes(client, store, export):
     patch(client, "t1", "ZCONTENT", "edited here")
-    client.get("/db/download").close()
+    client.post("/db/download", headers=client.csrf).close()
     app = export()  # the app never restored the download
     add_tx(app, "app1")
     upload(client, app)

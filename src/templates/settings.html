@@ -56,7 +56,10 @@
   <h3>Download</h3>
   <p class="muted" style="font-size:14px;">The database as a <code>.mmbak</code> file, to restore in Money Manager
     {{- " if you don't use Drive" if gdrive_connected }}.</p>
-  <div class="actions" style="margin-top:8px;"><a class="btn-secondary" href="/db/download">Download</a></div>
+  <form method="post" action="/db/download" class="actions" style="margin-top:8px;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" class="btn-secondary">Download</button>
+  </form>
   {% else %}
   <h3>Upload a file</h3>
   <form method="post" action="/db/upload" enctype="multipart/form-data">
@@ -207,6 +210,10 @@
     <div class="actions">
       <button type="submit" class="btn-secondary">{{ 'Change' if has_password else 'Set' }} password</button>
     </div>
+  </form>
+  <form method="post" action="/account/logout-everywhere" onsubmit="return confirm('Log out on every device, this one too?');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="actions" style="margin-top:8px;"><button type="submit" class="btn-secondary">Log out everywhere</button></div>
   </form>
 </div>
 

@@ -26,6 +26,7 @@ lands either before the merge reads the db or after the result is in place.
 Drive is only waited for outside that lock.
 """
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -108,8 +109,9 @@ def _ensure_base(store, drive=False):
                     store.set_base(staged)
                 finally:
                     os.remove(staged)
-        except gdrive.GDriveError:
-            pass
+        except gdrive.GDriveError as e:
+            # The sync still works, two-way: more to decide in the review.
+            logging.getLogger("mmw").warning("no sync base, merging two-way: %s", e)
 
 
 def _known_md5s(store):
@@ -731,13 +733,18 @@ def _find_row(p, table, key):
 def _problem_view(p, names, issue):
     kind, table, key, value = issue
     lt, rt = p.local.tables, p.remote.tables
-    if kind == "transfer":
+    if kind in ("transfer", "transfer_mismatch"):
         legs = []
         for snap in (p.local, p.remote):
             T = snap.tables[table]
             i = T.index("txUidTrans")
             legs += [T.as_dict(r) for r in T.rows.values() if r[i] == key[0]]
         row = next((r for r in legs if r.get("DO_TYPE") == "3"), legs[0] if legs else {})
+        if kind == "transfer_mismatch":
+            return {"text": f"The two legs of this transfer would disagree on the {' and '.join(value)}, because "
+                            "they were decided differently or changed apart.",
+                    "tx": names.tx(row) if row else None,
+                    "fix": "Choose the same side for both legs, or make them agree on one side, then check again."}
         return {"text": "This transfer would be left with only one of its two legs, because one leg was deleted "
                         "on one side and the other was changed on the other.",
                 "tx": names.tx(row) if row else None,

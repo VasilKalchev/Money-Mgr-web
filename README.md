@@ -75,6 +75,8 @@ exposing it.
 | `-e TZ=Etc/UTC` | [Time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) for transaction times and backup names, e.g. `Europe/Sofia`. |
 | `-e UMASK=022` | Umask for the files the app writes. |
 | `-e MMW_BACKUP_KEEP=30` | Default number of backups to keep per user; Settings -> Advanced options overrides it. |
+| `-e MMW_LOG_LEVEL=INFO` | How much the app logs (failed logins, user and token changes, sync results). |
+| `-e MMW_LOG_LEVEL=INFO` | How much the app logs (failed logins, user and token changes, sync results). |
 | `-e MMW_COOKIE_SECURE=1` | The app is only reached over HTTPS. Marks the login cookie HTTPS-only and sends HSTS. |
 | `-e MMW_TRUSTED_PROXIES=` | Comma-separated addresses or CIDRs of your reverse proxy. From these, `X-Forwarded-For` is trusted for the client's real address (used by login throttling), and so is `MMW_AUTH_HEADER`. |
 | `-e MMW_AUTH_HEADER=` | See [Logging in through an SSO proxy](#logging-in-through-an-sso-proxy). |

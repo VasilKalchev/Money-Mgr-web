@@ -14,8 +14,11 @@ Each function takes a writable connection from the caller, who commits it
 discards the connection, so it writes nothing.
 """
 import math
+import re
 import uuid
 from datetime import datetime
+
+from reads import round_money
 
 
 class EditError(Exception):
@@ -37,6 +40,15 @@ ACCOUNT_STATUSES = {"0", "1", "2", "3"}
 CATEGORY_FIELDS = {"name", "order"}
 # C_IS_DEL is '' or NULL on a live category, never 0 (docs/MM_DB_SCHEMA.md).
 LIVE_CATEGORY = "IFNULL(NULLIF(C_IS_DEL, ''), 0) + 0 <> 1"
+# No real amount comes near this, and far above it sums and rates overflow.
+MAX_AMOUNT = 1e12
+_NUMBER = re.compile(r"\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*", re.ASCII)
+# What create_transaction() reads. uid: the caller's own, so a create sent
+# twice is refused rather than added twice.
+CREATE_FIELDS = {"type", "account", "amount", "date", "time", "category", "to_account", "to_amount", "note",
+                 "description", "entered_amount", "entered_currency", "fee", "fee_category", "fee_note", "uid"}
+# Leave the amount as it is (see _amount_columns).
+_KEEP = object()
 
 
 def _rows(con, sql, params=()):
@@ -91,11 +103,14 @@ def _check_category(con, uid, tree):
 
 def _amount_arg(value, name="amount", allow_zero=False):
     """A finite amount: more than 0, or 0 or more."""
+    # float() alone also takes True and "1_000".
+    if isinstance(value, bool) or (isinstance(value, str) and not _NUMBER.fullmatch(value)):
+        raise EditError(f"invalid {name}")
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise EditError(f"invalid {name}")
-    if not math.isfinite(v):
+    if not math.isfinite(v) or abs(v) > MAX_AMOUNT:
         raise EditError(f"invalid {name}")
     if v < 0 or (v == 0 and not allow_zero):
         raise EditError(f"{name} must " + ("not be negative" if allow_zero else "be positive"))
@@ -111,9 +126,9 @@ def _text_arg(value, name):
 
 def _order_arg(value):
     """A display order (ORDERSEQ): a whole number, 0 or more."""
-    if isinstance(value, str) and value.strip().isdigit():
+    if isinstance(value, str) and re.fullmatch(r"\s*\d{1,9}\s*", value, re.ASCII):
         return int(value)
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10**9:
         return value
     raise EditError("order must be a whole number, 0 or more")
 
@@ -138,23 +153,69 @@ def _currency_rate(con, uid):
 
 
 def _fmt_money(x, decimals):
-    return str(int(round(x))) if decimals == 0 else str(round(x, decimals))
+    x = round_money(x, decimals)
+    return str(int(x)) if decimals == 0 else str(x)
+
+
+def _no_fee(fee):
+    return fee is None or fee == "" or (fee == 0 and not isinstance(fee, bool))
+
+
+def _main_decimals(con):
+    rows = _rows(con, "SELECT DECIMAL_POINT FROM CURRENCY WHERE IS_MAIN_CURRENCY = 1 LIMIT 1")
+    return _decimals(rows[0]["DECIMAL_POINT"]) if rows else 2
+
+
+def _currency_decimals(con, uid):
+    rows = _rows(con, "SELECT DECIMAL_POINT FROM CURRENCY WHERE uid = ?", (uid,))
+    return _decimals(rows[0]["DECIMAL_POINT"]) if rows else 2
+
+
+def _decimals(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 2
+
+
+def _zmoney(con, amount, rate):
+    """amount * rate in the main currency, rounded to its decimals."""
+    return round_money(amount * rate, _main_decimals(con))
+
+
+def _convert(con, amount, rate, to_rate, to_currency_uid):
+    """amount of a currency at rate, in the currency to_currency_uid at
+    to_rate. Refused without both rates: 1:1 would be made up."""
+    if not rate or not to_rate:
+        raise EditError("there is no rate between these currencies; give the amount")
+    return round_money(amount * rate / to_rate, _currency_decimals(con, to_currency_uid))
+
+
+def _account_currency(con, account_uid):
+    row = _find(con, "SELECT currencyUid FROM ASSETS WHERE uid = ?", account_uid)
+    return row["currencyUid"] if row else None
 
 
 def _amount_columns(con, uid, value, account_uid=None):
     """The columns to write to set a row's AMOUNT_ACCOUNT: it, plus IN_ZMONEY
     and ZMONEY restated to match. account_uid: the account the row is moving
-    to, if it is, whose currency's rate ZMONEY then uses.
+    to, if it is, whose currency's rate ZMONEY then uses. value _KEEP keeps
+    the amount, converted if the new account is in another currency.
 
-    IN_ZMONEY keeps the row's existing entered/account ratio (the app's own
-    conversion, e.g. the BGN peg), so it scales with the new amount. ZMONEY is
-    the amount in the main currency: AMOUNT_ACCOUNT * the account currency's
-    RATE, rounded to 2 places.
+    Within one currency IN_ZMONEY keeps the row's existing entered/account
+    ratio (the app's own conversion, e.g. the BGN peg), so it scales with the
+    new amount. When the account's currency changes the ratio means nothing:
+    what was entered stays, unless it was the amount itself and a new one is
+    given, or it's in the new currency. ZMONEY is the amount in the main
+    currency: AMOUNT_ACCOUNT * the account currency's RATE.
     """
-    new = _amount_arg(value, allow_zero=True)
     rows = _rows(con, """
-        SELECT i.AMOUNT_ACCOUNT, i.IN_ZMONEY, cu.DECIMAL_POINT AS tx_dec, acu.RATE AS acct_rate
+        SELECT i.AMOUNT_ACCOUNT, i.IN_ZMONEY, i.currencyUid, cu.DECIMAL_POINT AS tx_dec,
+               old.currencyUid AS old_currency, oldcu.RATE AS old_rate,
+               a.currencyUid AS new_currency, acu.RATE AS acct_rate
         FROM INOUTCOME i
+        LEFT JOIN ASSETS old ON old.uid = i.assetUid
+        LEFT JOIN CURRENCY oldcu ON oldcu.uid = old.currencyUid
         LEFT JOIN ASSETS a ON a.uid = IFNULL(?, i.assetUid)
         LEFT JOIN CURRENCY acu ON acu.uid = a.currencyUid
         LEFT JOIN CURRENCY cu ON cu.uid = i.currencyUid
@@ -169,8 +230,20 @@ def _amount_columns(con, uid, value, account_uid=None):
         old, old_in = 0.0, None
     tx_dec = r["tx_dec"] if r["tx_dec"] is not None else 2
     acct_rate = float(r["acct_rate"] or 1.0)
-    cols = {"AMOUNT_ACCOUNT": new, "ZMONEY": _fmt_money(new * acct_rate, 2)}
-    if old_in is not None:
+    moved = bool(r["old_currency"] and r["new_currency"] and r["old_currency"] != r["new_currency"])
+    if value is not _KEEP:
+        new = _amount_arg(value, allow_zero=True)
+    elif moved:
+        new = _convert(con, _amount_arg(r["AMOUNT_ACCOUNT"], allow_zero=True), float(r["old_rate"] or 0),
+                       float(r["acct_rate"] or 0), r["new_currency"])
+    else:
+        new = _amount_arg(r["AMOUNT_ACCOUNT"], allow_zero=True)
+    cols = {"AMOUNT_ACCOUNT": new, "ZMONEY": _fmt_money(new * acct_rate, _main_decimals(con))}
+    if moved:
+        if r["currencyUid"] == r["new_currency"] or (value is not _KEEP and r["currencyUid"] == r["old_currency"]):
+            cols["currencyUid"] = r["new_currency"]
+            cols["IN_ZMONEY"] = _fmt_money(new, _currency_decimals(con, r["new_currency"]))
+    elif old_in is not None:
         cols["IN_ZMONEY"] = _fmt_money(old_in * new / old, tx_dec) if old else _fmt_money(new, tx_dec)
     return cols
 
@@ -219,7 +292,7 @@ def create_transaction(con, data):
     if "to_amount" in data and not is_transfer:
         raise EditError("to_amount is only for transfers")
     fee = None
-    if data.get("fee") not in (None, "", 0):
+    if not _no_fee(data.get("fee")):
         if not is_transfer:
             raise EditError("a fee is only for transfers")
         fee = _amount_arg(data["fee"], "fee")
@@ -227,8 +300,9 @@ def create_transaction(con, data):
         if not isinstance(data.get("fee_note", ""), str):
             raise EditError("fee_note must be text")
 
-    date_str = data.get("date", "")
-    dt = _parse_datetime(date_str, data.get("time", ""))
+    dt = _parse_datetime(data.get("date", ""), data.get("time", ""))
+    # WDATE is compared as text, so always YYYY-MM-DD.
+    date_str = dt.strftime("%Y-%m-%d")
 
     is_adjustment = do_type in ("7", "8")
     category_uid = "-4" if is_adjustment else ("" if is_transfer else data.get("category", ""))
@@ -247,7 +321,18 @@ def create_transaction(con, data):
     rate = _currency_rate(con, currency_uid)
     now_ms = _now_ms()
     zdate = str(int(dt.timestamp() * 1000))
-    uid = str(uuid.uuid4())
+    uid = data.get("uid")
+    if uid is None:
+        uid = str(uuid.uuid4())
+    else:
+        try:
+            canonical = str(uuid.UUID(uid))
+        except (ValueError, TypeError, AttributeError):
+            canonical = None
+        if uid != canonical:
+            raise EditError("uid must be a UUID in lower case")
+        if _rows(con, "SELECT 1 FROM INOUTCOME WHERE uid = ?", (uid,)):
+            raise EditError("there is already a transaction with this uid", 409)
 
     if is_transfer:
         to_rate = _currency_rate(con, to_currency_uid)
@@ -257,7 +342,8 @@ def create_transaction(con, data):
             # amount is in the source account's currency; convert to the
             # destination account's currency via each currency's rate to the
             # shared base currency.
-            to_amount = round(amount * rate / to_rate, 2) if to_rate else amount
+            to_amount = (amount if to_currency_uid == currency_uid
+                         else _convert(con, amount, rate, to_rate, to_currency_uid))
         mirror_uid = str(uuid.uuid4())
         tx_uid_trans = str(uuid.uuid4())
         fee_link = str(uuid.uuid4()) if fee else ""
@@ -271,9 +357,9 @@ def create_transaction(con, data):
                 (?, ?, ?, '3', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, '0', 0, 0, 0, ?),
                 (?, ?, ?, '4', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, '0', 0, 0, 0, ?)
             """,
-            (uid, date_str, zdate, note, description, amount, entered_amount, round(amount * rate, 2),
+            (uid, date_str, zdate, note, description, amount, entered_amount, _zmoney(con, amount, rate),
              account_uid, to_account_uid, entered_currency_uid, tx_uid_trans, fee_link, now_ms,
-             mirror_uid, date_str, zdate, note, description, to_amount, to_amount, round(to_amount * to_rate, 2),
+             mirror_uid, date_str, zdate, note, description, to_amount, to_amount, _zmoney(con, to_amount, to_rate),
              to_account_uid, account_uid, to_currency_uid, tx_uid_trans, fee_link, now_ms),
         )
         if fee:
@@ -290,7 +376,7 @@ def create_transaction(con, data):
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', 0, '0', 0, 0, 0, ?)
         """,
         (uid, date_str, zdate, do_type, note, description,
-         amount, entered_amount, round(amount * rate, 2),
+         amount, entered_amount, _zmoney(con, amount, rate),
          account_uid, entered_currency_uid, category_uid, now_ms),
     )
     return uid
@@ -307,7 +393,7 @@ def _insert_fee(con, link, date_str, zdate, note, fee, rate, account_uid, curren
              IS_DEL, CARDDIVIDMONTH, MARK, syncVersion, isSynced, UTIME)
         VALUES (?, ?, ?, '1', ?, '', ?, ?, ?, ?, '', ?, ?, '', ?, 0, '0', 0, 0, 0, ?)
         """,
-        (str(uuid.uuid4()), date_str, str(int(zdate) + 1), note, fee, fee, round(fee * rate, 2),
+        (str(uuid.uuid4()), date_str, str(int(zdate) + 1), note, fee, fee, _zmoney(con, fee, rate),
          account_uid, currency_uid, category_uid, link, now_ms),
     )
 
@@ -323,7 +409,7 @@ def set_transfer_fee(con, uid, fee, category=None):
         raise EditError("not found", 404)
     if row["DO_TYPE"] not in ("3", "4"):
         raise EditError("a fee is only for transfers")
-    remove = fee in (None, "", 0)
+    remove = _no_fee(fee)
     if not remove:
         fee = _amount_arg(fee, "fee")
         if category is not None:
@@ -419,8 +505,11 @@ def update_transaction(con, uid, changes):
         dt = _parse_datetime(changes.get("date", row["WDATE"]), changes.get("time", old_time))
         cols["WDATE"], cols["ZDATE"] = dt.strftime("%Y-%m-%d"), str(int(dt.timestamp() * 1000))
     if "amount" in changes or "account" in changes:
-        # A new account can mean a new currency rate, so ZMONEY is restated too.
-        cols.update(_amount_columns(con, uid, changes.get("amount", row["AMOUNT_ACCOUNT"]), changes.get("account")))
+        # A new account can mean a new currency, so the amount is restated too.
+        value = changes.get("amount", _KEEP)
+        if value is _KEEP and is_transfer and "to_account" not in changes:
+            value = _other_leg_amount(con, uid, row, cols.get("assetUid"))
+        cols.update(_amount_columns(con, uid, value, changes.get("account")))
     # Given entered values are written as they are, not rescaled with the amount.
     if "entered_amount" in changes:
         cols["IN_ZMONEY"] = _amount_arg(changes["entered_amount"], "entered_amount", allow_zero=True)
@@ -436,8 +525,7 @@ def update_transaction(con, uid, changes):
         # the transfer, so it moves with both.
         for fee in _rows(con, "SELECT uid, AMOUNT_ACCOUNT FROM INOUTCOME "
                               "WHERE txUidFee = ? AND DO_TYPE = '1' AND IFNULL(IS_DEL, 0) = 0", (row["txUidFee"],)):
-            fee_cols = {"assetUid": sender, **_amount_columns(con, fee["uid"], fee["AMOUNT_ACCOUNT"], sender)
-                        } if sender else {}
+            fee_cols = {"assetUid": sender, **_amount_columns(con, fee["uid"], _KEEP, sender)} if sender else {}
             if "ZDATE" in cols:
                 fee_cols.update(WDATE=cols["WDATE"], ZDATE=str(int(cols["ZDATE"]) + 1))
             updates.append((fee["uid"], fee_cols))
@@ -446,6 +534,23 @@ def update_transaction(con, uid, changes):
         if u and c:
             _update(con, "INOUTCOME", {**c, "UTIME": now}, {"uid": u})
     return mirror_uid
+
+
+def _other_leg_amount(con, uid, row, account_uid):
+    """For a transfer row moving to account_uid: the other row's amount if the
+    move puts both in one currency, as such a transfer's amounts are the same;
+    else _KEEP."""
+    if not account_uid:
+        return _KEEP
+    currency = _account_currency(con, account_uid)
+    if currency == _account_currency(con, row["assetUid"]):
+        return _KEEP
+    other = _rows(con, "SELECT AMOUNT_ACCOUNT, assetUid FROM INOUTCOME "
+                       "WHERE txUidTrans = ? AND uid <> ? AND DO_TYPE IN ('3', '4')",
+                  (row["txUidTrans"], uid)) if row["txUidTrans"] else []
+    if len(other) != 1 or _account_currency(con, other[0]["assetUid"]) != currency:
+        return _KEEP
+    return other[0]["AMOUNT_ACCOUNT"]
 
 
 def _transfer_mirror_changes(con, uid, row, changes, cols):
@@ -475,8 +580,10 @@ def _transfer_mirror_changes(con, uid, row, changes, cols):
     elif "amount" in changes and same_currency:
         amount = cols["AMOUNT_ACCOUNT"]
     elif other_account:
-        # Its amount stays, restated in its new account's currency.
-        amount = other[0]["AMOUNT_ACCOUNT"]
+        # Its amount stays, converted to its new account's currency. If that
+        # is this row's currency now, it's this row's amount.
+        moved = _account_currency(con, other_account) != _account_currency(con, other[0]["assetUid"])
+        amount = cols.get("AMOUNT_ACCOUNT", row["AMOUNT_ACCOUNT"]) if moved and same_currency else _KEEP
     else:
         return other_uid, out
     out.update(_amount_columns(con, other_uid, amount, other_account))
@@ -550,8 +657,10 @@ def _move(con, table, rows, uid, by, key, stamp):
     if uid not in order:
         raise EditError("not found", 404)
     i = order.index(uid)
+    if type(by) is not int or by not in (-1, 1):
+        raise EditError("move must be -1 or 1")
     j = i + by
-    if by not in (-1, 1) or not 0 <= j < len(order):
+    if not 0 <= j < len(order):
         return
     order[i], order[j] = order[j], order[i]
     now = _now_ms()
@@ -631,6 +740,8 @@ def create_category(con, tree, data):
         raise EditError("tree must be 0 (income) or 1 (expense)")
     name = _text_arg(data.get("name"), "name")
     parent = data.get("parent") or ""
+    if not isinstance(parent, str):
+        raise EditError("unknown parent category")
     if parent and not _rows(con, f"SELECT 1 FROM ZCATEGORY WHERE uid = ? AND TYPE = ? AND STATUS = 0 "
                                  f"AND {LIVE_CATEGORY}", (parent, tree)):
         raise EditError("unknown parent category")

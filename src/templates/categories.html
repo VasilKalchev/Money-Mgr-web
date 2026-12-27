@@ -2,14 +2,14 @@
 {% block title %}Categories{% endblock %}
 {% block content %}
 
-{% macro rows_cell(uid) %}
-{%- set entries = totals.get(uid, []) -%}
+{% macro rows_cell(uid, tree) %}
+{%- set entries = totals.get((uid, tree), []) -%}
 {%- set n = entries | sum(attribute=2) -%}
 <span class="js-num" data-raw="{{ n }}">{{ n | num }}</span>
 {%- endmacro %}
 
-{% macro total_cell(uid) %}
-{%- set entries = totals.get(uid, []) -%}
+{% macro total_cell(uid, tree) %}
+{%- set entries = totals.get((uid, tree), []) -%}
 {%- if not entries -%}
 <span class="js-amt" data-raw="0">0.00</span>
 {%- else -%}
@@ -45,8 +45,8 @@
         <input type="text" value="{{ root.NAME }}"
                onchange="patchField('/api/categories/{{ root.uid }}/{{ root.TYPE }}', 'NAME', this.value, this)">
       </td>
-      <td class="amount" data-col="rows">{{ rows_cell(root.uid) }}</td>
-      <td class="amount" data-col="total">{{ total_cell(root.uid) }}</td>
+      <td class="amount" data-col="rows">{{ rows_cell(root.uid, 0) }}</td>
+      <td class="amount" data-col="total">{{ total_cell(root.uid, 0) }}</td>
       <td data-col="uid"><span class="muted" style="font-size:11px;">{{ root.uid }}</span></td>
       <td class="amount" data-col="order">{{ root.ORDERSEQ if root.ORDERSEQ is not none else '' }}</td>
       <td data-col="deleted">{{ root.C_IS_DEL if root.C_IS_DEL not in (None, '') else '' }}</td>
@@ -60,8 +60,8 @@
         <input type="text" value="{{ k.NAME }}"
                onchange="patchField('/api/categories/{{ k.uid }}/{{ k.TYPE }}', 'NAME', this.value, this)">
       </td>
-      <td class="amount" data-col="rows">{{ rows_cell(k.uid) }}</td>
-      <td class="amount" data-col="total">{{ total_cell(k.uid) }}</td>
+      <td class="amount" data-col="rows">{{ rows_cell(k.uid, 0) }}</td>
+      <td class="amount" data-col="total">{{ total_cell(k.uid, 0) }}</td>
       <td data-col="uid"><span class="muted" style="font-size:11px;">{{ k.uid }}</span></td>
       <td class="amount" data-col="order">{{ k.ORDERSEQ if k.ORDERSEQ is not none else '' }}</td>
       <td data-col="deleted">{{ k.C_IS_DEL if k.C_IS_DEL not in (None, '') else '' }}</td>
@@ -95,8 +95,8 @@
         <input type="text" value="{{ root.NAME }}"
                onchange="patchField('/api/categories/{{ root.uid }}/{{ root.TYPE }}', 'NAME', this.value, this)">
       </td>
-      <td class="amount" data-col="rows">{{ rows_cell(root.uid) }}</td>
-      <td class="amount" data-col="total">{{ total_cell(root.uid) }}</td>
+      <td class="amount" data-col="rows">{{ rows_cell(root.uid, 1) }}</td>
+      <td class="amount" data-col="total">{{ total_cell(root.uid, 1) }}</td>
       <td data-col="uid"><span class="muted" style="font-size:11px;">{{ root.uid }}</span></td>
       <td class="amount" data-col="order">{{ root.ORDERSEQ if root.ORDERSEQ is not none else '' }}</td>
       <td data-col="deleted">{{ root.C_IS_DEL if root.C_IS_DEL not in (None, '') else '' }}</td>
@@ -110,8 +110,8 @@
         <input type="text" value="{{ k.NAME }}"
                onchange="patchField('/api/categories/{{ k.uid }}/{{ k.TYPE }}', 'NAME', this.value, this)">
       </td>
-      <td class="amount" data-col="rows">{{ rows_cell(k.uid) }}</td>
-      <td class="amount" data-col="total">{{ total_cell(k.uid) }}</td>
+      <td class="amount" data-col="rows">{{ rows_cell(k.uid, 1) }}</td>
+      <td class="amount" data-col="total">{{ total_cell(k.uid, 1) }}</td>
       <td data-col="uid"><span class="muted" style="font-size:11px;">{{ k.uid }}</span></td>
       <td class="amount" data-col="order">{{ k.ORDERSEQ if k.ORDERSEQ is not none else '' }}</td>
       <td data-col="deleted">{{ k.C_IS_DEL if k.C_IS_DEL not in (None, '') else '' }}</td>

@@ -76,8 +76,8 @@ def test_facets_leave_out_their_own_filter(con):
     assert facets["description"] == {"yes": 2, "no": 2}
     assert facets["account"] == {"a1": 2, "a2": 2}
     assert facets["type"] == {"0": 1, "1": 3}
-    assert facets["category_own"] == {"c-food": 1, "c-food-out": 1, "c-salary": 1, "c-fun": 1}
-    assert facets["category"]["c-food"] == 2  # a root counts its children's rows
+    assert facets["category_own"] == {"1:c-food": 1, "1:c-food-out": 1, "0:c-salary": 1, "1:c-fun": 1}
+    assert facets["category"]["1:c-food"] == 2  # a root counts its children's rows
     # The account filter narrows every count but the account facet's own.
     facets = reads.transaction_facets(con, filters(con, ("account", "a1")))
     assert facets["account"] == {"a1": 2, "a2": 2}

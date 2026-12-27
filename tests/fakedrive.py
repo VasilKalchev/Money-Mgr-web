@@ -22,6 +22,9 @@ class Resp:
     def iter_content(self, n):
         yield self.content
 
+    def close(self):
+        pass
+
 
 class FakeDrive:
     """One folder ("MoneyManager", id folder1) of files. add() puts a file

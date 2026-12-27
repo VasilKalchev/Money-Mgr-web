@@ -133,7 +133,10 @@ def _token_request(store, data):
         }, timeout=TIMEOUT)
     except requests.RequestException as e:
         raise GDriveError(f"Couldn't reach Google: {e}") from e
-    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    try:
+        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    except ValueError:
+        body = {}
     if r.status_code != 200:
         if body.get("error") == "invalid_grant":
             raise GDriveError(
@@ -141,6 +144,8 @@ def _token_request(store, data):
                 "app left in \"Testing\" expire after 7 days). Reconnect Google Drive."
             )
         raise GDriveError(f"Google sign-in failed: {body.get('error_description') or body.get('error') or r.status_code}.")
+    if not body.get("access_token"):
+        raise GDriveError("Google sign-in failed: the answer had no access token.")
     return body
 
 
@@ -228,9 +233,15 @@ def file_meta(store, file_id):
 
 def download(store, file, dest):
     r = _get(store, f"files/{file['id']}", stream=True, alt="media")
-    with open(dest, "wb") as f:
-        for chunk in r.iter_content(1 << 20):
-            f.write(chunk)
+    # Streamed, so the connection can still fail here.
+    try:
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+    except requests.RequestException as e:
+        raise GDriveError(f"The download from Google Drive was cut off: {e}") from e
+    finally:
+        r.close()
 
 
 def upload(store, file, path):

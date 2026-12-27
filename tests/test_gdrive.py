@@ -28,6 +28,9 @@ class Resp:
     def iter_content(self, n):
         yield self.content
 
+    def close(self):
+        pass
+
 
 @pytest.fixture(autouse=True)
 def clean_tokens(monkeypatch):
