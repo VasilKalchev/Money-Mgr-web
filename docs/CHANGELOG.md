@@ -45,6 +45,8 @@ Notable changes to Money Mgr web. The format follows
 
 ### Fixed
 
+- API: transaction amounts come without binary noise (9.34, not
+  9.340000000000002). Fractions of a cent are kept.
 - The app can be used with a keyboard: rows, form fields and pickers take
   the focus, Enter or Space opens them, and the amount pad takes typed
   digits. Dialogs close with Escape or Back.

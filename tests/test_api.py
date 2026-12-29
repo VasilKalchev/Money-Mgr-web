@@ -799,6 +799,23 @@ def test_batch_limit_and_token(api):
     assert row("t1")["ZCONTENT"] == "lunch"
 
 
+# -- binary noise --------------------------------------------------------------------
+
+def test_amounts_without_binary_noise(api):
+    noisy, restated = 1.1 + 2.2, 10 / 1.95583
+    assert noisy != 3.3  # 3.3000000000000003
+    mmbak.add_tx(db_path(), "noisy", amount=noisy, IN_ZMONEY=str(noisy))
+    mmbak.add_tx(db_path(), "restated", amount=restated)
+    t = api.get("transactions/noisy").get_json()["transaction"]
+    assert (t["amount"], t["entered_amount"]) == (3.3, 3.3)
+    t = api.get("transactions/restated").get_json()["transaction"]
+    assert t["amount"] == 5.1129188120  # the fraction of a cent stays
+    # expect takes the reply's value, and the stored one is left as it was.
+    r = api.patch("transactions/restated", {"note": "n", "expect": {"amount": t["amount"]}})
+    assert r.status_code == 200, r.get_json()
+    assert row("noisy")["AMOUNT_ACCOUNT"] == noisy
+
+
 # -- balances ------------------------------------------------------------------------
 
 def balances(api, qs=""):

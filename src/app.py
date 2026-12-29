@@ -1786,6 +1786,16 @@ def _int_arg(name, default, lo, hi=2**63 - 1):
     return v
 
 
+# Cuts binary noise (9.340000000000002) from a row's amounts in replies. Far
+# finer than a cent, since restated amounts keep fractions of one on purpose.
+_AMOUNT_PLACES = 10
+
+
+def _amount_or_none(v):
+    v = _num_or_none(v)
+    return None if v is None else round(v, _AMOUNT_PLACES)
+
+
 def _v1_transaction(r, lookups):
     do_type = r["DO_TYPE"]
     _, path = reads.category_path(lookups[0 if do_type == "0" else 1], r["ctgUid"])
@@ -1795,9 +1805,9 @@ def _v1_transaction(r, lookups):
         "date": r["WDATE"],
         "time": r["tx_time"],
         "timestamp_ms": _num_or_none(r["ZDATE"], int),
-        "amount": _num_or_none(r["AMOUNT_ACCOUNT"]),
+        "amount": _amount_or_none(r["AMOUNT_ACCOUNT"]),
         "currency": r["account_currency_iso"],
-        "entered_amount": _num_or_none(r["IN_ZMONEY"]),
+        "entered_amount": _amount_or_none(r["IN_ZMONEY"]),
         "entered_currency": r["currency_iso"],
         "account_uid": r["account_uid"],
         "account": r["account_name"],

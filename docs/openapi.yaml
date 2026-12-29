@@ -39,6 +39,10 @@ info:
     Amounts are numbers. This holds for every refusal, a 500 included, and a
     body over 8 MB is a 413. A written amount is at most 1e12.
 
+    A transaction's `amount` and `entered_amount` are rounded to 10 decimals
+    in replies. That drops binary noise (9.340000000000002) and keeps
+    fractions of a cent. The stored values aren't changed.
+
     ## Writes and sync
 
     API writes are like edits in the pages: the first write after a restart
